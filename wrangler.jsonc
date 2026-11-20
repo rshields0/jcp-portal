@@ -8,12 +8,21 @@
 	"main": "worker/index.ts",
 	"compatibility_date": "2026-08-25",
 	"assets": {
-		"not_found_handling": "single-page-application"
+  		"directory": "./dist",
+  		"not_found_handling": "single-page-application",
+  		"run_worker_first": ["/api/*"]
 	},
 	"observability": {
 		"enabled": true
 	},
-	"upload_source_maps": true
+	"upload_source_maps": true,
+	"d1_databases": [
+		{
+			"binding": "jcp_portal_db",
+			"database_name": "jcp-portal-db",
+			"database_id": "3d342cfc-75ab-4912-a98c-8d8d18369039"
+		}
+	]
 	/**
 	 * Smart Placement
 	 * https://developers.cloudflare.com/workers/configuration/smart-placement/#smart-placement
