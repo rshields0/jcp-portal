@@ -1,33 +1,64 @@
+import { createAuth } from "./auth.js";
+
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    // Database connection test
-    if (path === "/api/test-db" && request.method === "GET") {
-      try {
-        const result = await env.jcp_portal_db
-          .prepare(
-            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
-          )
-          .all();
+    // Better Auth endpoints
+    if (path === "/api/auth" || path.startsWith("/api/auth/")) {
+      const auth = createAuth(env, request);
+      return auth.handler(request);
+    }
 
-        return Response.json({
-          success: true,
-          message: "Connected to the JCP Portal database!",
-          tables: result.results,
-        });
-      } catch (error: unknown) {
+
+    // Protect all JCP API endpoints
+    if (path.startsWith("/api/")) {
+      const auth = createAuth(env, request);
+
+      // Require a valid login session
+      const session = await auth.api.getSession({
+        headers: request.headers,
+      });
+
+      if (!session) {
         return Response.json(
           {
             success: false,
-            error: error instanceof Error ? error.message : String(error),
+            error: "Authentication required.",
           },
-          { status: 500 }
+          { status: 401 }
+        );
+      }
+
+      // Require an active JCP account with league officer permissions
+      const jcpUser = await env.jcp_portal_db
+        .prepare(`
+          SELECT u.id
+          FROM users u
+          INNER JOIN user_roles ur ON ur.user_id = u.id
+          WHERE u.auth_provider = 'better-auth'
+            AND u.auth_subject = ?
+            AND u.is_active = 1
+            AND ur.role = 'league_officer'
+          LIMIT 1
+        `)
+        .bind(session.user.id)
+        .first<{ id: number }>();
+
+      if (!jcpUser) {
+        return Response.json(
+          {
+            success: false,
+            code: "PENDING_APPROVAL",
+            error: "Your account has not been approved for JCP Portal access.",
+          },
+          { status: 403 }
         );
       }
     }
+    
 
     // Retrieve all seasons
     if (path === "/api/seasons" && request.method === "GET") {
