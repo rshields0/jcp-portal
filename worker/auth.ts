@@ -1,4 +1,3 @@
-
 import { betterAuth } from "better-auth";
 
 declare global {
@@ -48,6 +47,28 @@ export function createAuth(env: AuthEnv, request: Request) {
     secret: env.BETTER_AUTH_SECRET,
 
     database: env.jcp_portal_db,
+
+    // Create a JCP approval record whenever a new login is registered.
+    databaseHooks: {
+      user: {
+        create: {
+          after: async (user) => {
+            await env.jcp_portal_db
+              .prepare(`
+                INSERT INTO account_approvals (
+                  auth_user_id,
+                  registration_name,
+                  registration_email
+                )
+                VALUES (?, ?, ?)
+                ON CONFLICT(auth_user_id) DO NOTHING
+              `)
+              .bind(user.id, user.name, user.email)
+              .run();
+          },
+        },
+      },
+    },
 
     emailAndPassword: {
       enabled: true,

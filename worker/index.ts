@@ -6,59 +6,510 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
+    let authenticatedJcpUserId: number | null = null;
+    let authenticatedAuthSubject: string | null = null;
+    let authenticatedJcpRoles: string[] = [];
+    let authenticatedPersonId: number | null = null;
+    let authenticatedPersonName: string | null = null;
+
     // Better Auth endpoints
     if (path === "/api/auth" || path.startsWith("/api/auth/")) {
       const auth = createAuth(env, request);
       return auth.handler(request);
     }
 
-
-    // Protect all JCP API endpoints
+    // Authenticate API requests and resolve the linked JCP account.
     if (path.startsWith("/api/")) {
       const auth = createAuth(env, request);
-
-      // Require a valid login session
-      const session = await auth.api.getSession({
-        headers: request.headers,
-      });
+      const session = await auth.api.getSession({ headers: request.headers });
 
       if (!session) {
         return Response.json(
-          {
-            success: false,
-            error: "Authentication required.",
-          },
+          { success: false, code: "AUTHENTICATION_REQUIRED", error: "Please sign in to continue." },
           { status: 401 }
         );
       }
 
-      // Require an active JCP account with league officer permissions
       const jcpUser = await env.jcp_portal_db
         .prepare(`
-          SELECT u.id
+          SELECT
+            u.id,
+            u.person_id,
+            u.is_active,
+            p.first_name,
+            p.last_name,
+            aa.status AS approval_status,
+            GROUP_CONCAT(DISTINCT ur.role) AS roles
           FROM users u
-          INNER JOIN user_roles ur ON ur.user_id = u.id
+          LEFT JOIN people p ON p.id = u.person_id
+          LEFT JOIN user_roles ur ON ur.user_id = u.id
+          LEFT JOIN account_approvals aa ON aa.auth_user_id = u.auth_subject
           WHERE u.auth_provider = 'better-auth'
             AND u.auth_subject = ?
-            AND u.is_active = 1
-            AND ur.role = 'league_officer'
+          GROUP BY u.id, u.person_id, u.is_active, p.first_name, p.last_name, aa.status
           LIMIT 1
         `)
         .bind(session.user.id)
-        .first<{ id: number }>();
+        .first<{
+          id: number;
+          person_id: number;
+          is_active: number;
+          first_name: string | null;
+          last_name: string | null;
+          approval_status: string | null;
+          roles: string | null;
+        }>();
 
       if (!jcpUser) {
+        const registration = await env.jcp_portal_db
+          .prepare(`SELECT status FROM account_approvals WHERE auth_user_id = ? LIMIT 1`)
+          .bind(session.user.id)
+          .first<{ status: string }>();
+
+        const status = registration?.status;
+        const messages: Record<string, { code: string; error: string }> = {
+          pending_approval: {
+            code: "PENDING_APPROVAL",
+            error: "Your email is verified. Your JCP Portal registration is waiting for a league officer to review it.",
+          },
+          rejected: {
+            code: "ACCOUNT_REJECTED",
+            error: "Your JCP Portal registration was not approved. Please contact a league officer for assistance.",
+          },
+          suspended: {
+            code: "ACCOUNT_SUSPENDED",
+            error: "Your JCP Portal account has been suspended. Please contact a league officer for assistance.",
+          },
+        };
+        const result = messages[status || ""] || {
+          code: "JCP_ACCOUNT_NOT_LINKED",
+          error: "Your sign-in is valid, but it is not linked to a JCP Portal person profile. Please contact a league officer.",
+        };
+        return Response.json({ success: false, ...result }, { status: 403 });
+      }
+
+      if (jcpUser.is_active !== 1) {
         return Response.json(
           {
             success: false,
-            code: "PENDING_APPROVAL",
-            error: "Your account has not been approved for JCP Portal access.",
+            code: "LOGIN_DEACTIVATED",
+            error: "Your JCP Portal login has been deactivated. Your league profile is unchanged. Please contact a league officer if you believe this is an error.",
+          },
+          { status: 403 }
+        );
+      }
+
+      if (jcpUser.approval_status && jcpUser.approval_status !== "approved") {
+        const code = jcpUser.approval_status === "rejected" ? "ACCOUNT_REJECTED" :
+          jcpUser.approval_status === "suspended" ? "ACCOUNT_SUSPENDED" : "PENDING_APPROVAL";
+        const error = code === "ACCOUNT_REJECTED"
+          ? "Your JCP Portal registration was not approved. Please contact a league officer for assistance."
+          : code === "ACCOUNT_SUSPENDED"
+            ? "Your JCP Portal account has been suspended. Please contact a league officer for assistance."
+            : "Your JCP Portal registration is waiting for a league officer to review it.";
+        return Response.json({ success: false, code, error }, { status: 403 });
+      }
+
+      authenticatedJcpUserId = jcpUser.id;
+      authenticatedAuthSubject = session.user.id;
+      authenticatedJcpRoles = (jcpUser.roles || "").split(",").filter(Boolean);
+      authenticatedPersonId = jcpUser.person_id;
+      authenticatedPersonName = [jcpUser.first_name, jcpUser.last_name].filter(Boolean).join(" ") || null;
+
+      // All currently implemented management APIs are officer-only. Approved
+      // Person and Area Rep accounts can call /api/me while their scoped portal
+      // features are being implemented; they are never misreported as pending.
+      if (path !== "/api/me" && !authenticatedJcpRoles.includes("league_officer")) {
+        return Response.json(
+          {
+            success: false,
+            code: "ROLE_ACCESS_RESTRICTED",
+            error: "Your JCP Portal account is approved and active, but this area is currently available only to league officers.",
           },
           { status: 403 }
         );
       }
     }
+
+    // Return the signed-in user's JCP account and role information.
+    if (path === "/api/me" && request.method === "GET") {
+      return Response.json({
+        success: true,
+        user: {
+          id: authenticatedJcpUserId,
+          person_id: authenticatedPersonId,
+          name: authenticatedPersonName,
+          roles: authenticatedJcpRoles,
+          login_status: "active",
+        },
+      });
+    }
+
+
     
+    // ==========================================
+    // ACCOUNT APPROVALS
+    // ==========================================
+
+    // Retrieve verified registrations awaiting approval
+    if (path === "/api/account-approvals" && request.method === "GET") {
+      try {
+        const result = await env.jcp_portal_db
+          .prepare(`
+            SELECT
+              aa.id,
+              aa.registration_name,
+              aa.registration_email,
+              aa.status,
+              aa.created_at
+            FROM account_approvals aa
+            INNER JOIN user au ON au.id = aa.auth_user_id
+            WHERE aa.status = 'pending_approval'
+              AND au.emailVerified = 1
+            ORDER BY aa.created_at, aa.registration_name
+          `)
+          .all();
+
+        return Response.json({
+          success: true,
+          registrations: result.results,
+        });
+      } catch (error: unknown) {
+        return Response.json(
+          {
+            success: false,
+            error: error instanceof Error ? error.message : String(error),
+          },
+          { status: 500 }
+        );
+      }
+    }
+
+
+    // Approve a registration and link it to a JCP person
+    const approveRegistrationMatch = path.match(
+      /^\/api\/account-approvals\/(\d+)\/approve$/
+    );
+
+    if (approveRegistrationMatch && request.method === "POST") {
+      try {
+        if (!authenticatedJcpUserId) {
+          return Response.json(
+            { success: false, error: "Officer authorization required." },
+            { status: 403 }
+          );
+        }
+
+        const approvalId = Number(approveRegistrationMatch[1]);
+
+        const body = await request.json<{
+          person_id?: number;
+          first_name?: string;
+          last_name?: string;
+          phone?: string | null;
+          role?: string;
+        }>();
+
+        const role = body.role?.trim();
+
+        if (!role || !["person", "area_rep", "league_officer"].includes(role)) {
+          return Response.json(
+            { success: false, error: "A valid JCP role is required." },
+            { status: 400 }
+          );
+        }
+
+        const approval = await env.jcp_portal_db
+          .prepare(`
+            SELECT
+              aa.id,
+              aa.auth_user_id,
+              aa.registration_name,
+              aa.registration_email,
+              aa.status,
+              au.emailVerified
+            FROM account_approvals aa
+            INNER JOIN user au ON au.id = aa.auth_user_id
+            WHERE aa.id = ?
+          `)
+          .bind(approvalId)
+          .first<{
+            id: number;
+            auth_user_id: string;
+            registration_name: string;
+            registration_email: string;
+            status: string;
+            emailVerified: number;
+          }>();
+
+        if (!approval) {
+          return Response.json(
+            { success: false, error: "Registration not found." },
+            { status: 404 }
+          );
+        }
+
+        if (approval.status !== "pending_approval") {
+          return Response.json(
+            { success: false, error: "This registration has already been reviewed." },
+            { status: 409 }
+          );
+        }
+
+        if (!approval.emailVerified) {
+          return Response.json(
+            { success: false, error: "The registrant must verify their email first." },
+            { status: 400 }
+          );
+        }
+
+        // Confirm the requested role is configured in JCP permissions.
+        const validRole = await env.jcp_portal_db
+          .prepare(`
+            SELECT 1
+            FROM role_permissions
+            WHERE role = ?
+            LIMIT 1
+          `)
+          .bind(role)
+          .first();
+
+        if (!validRole) {
+          return Response.json(
+            { success: false, error: "The selected role is not configured." },
+            { status: 400 }
+          );
+        }
+
+        let personId: number | null = null;
+        let createPerson = false;
+
+        if (body.person_id !== undefined) {
+          personId = Number(body.person_id);
+
+          if (!Number.isInteger(personId) || personId <= 0) {
+            return Response.json(
+              { success: false, error: "Invalid person ID." },
+              { status: 400 }
+            );
+          }
+
+          const person = await env.jcp_portal_db
+            .prepare(`
+              SELECT id
+              FROM people
+              WHERE id = ? AND is_active = 1
+            `)
+            .bind(personId)
+            .first<{ id: number }>();
+
+          if (!person) {
+            return Response.json(
+              { success: false, error: "The selected person does not exist or is inactive." },
+              { status: 404 }
+            );
+          }
+        } else {
+          const firstName = body.first_name?.trim();
+          const lastName = body.last_name?.trim();
+
+          if (!firstName || !lastName) {
+            return Response.json(
+              { success: false, error: "First and last name are required for a new person." },
+              { status: 400 }
+            );
+          }
+
+          createPerson = true;
+
+          // The new person's email will be the registration email.
+          const existingPerson = await env.jcp_portal_db
+            .prepare(`
+              SELECT id
+              FROM people
+              WHERE LOWER(email) = LOWER(?)
+            `)
+            .bind(approval.registration_email)
+            .first();
+
+          if (existingPerson) {
+            return Response.json(
+              {
+                success: false,
+                error: "A person with this email already exists. Match the registration to that existing person instead.",
+              },
+              { status: 409 }
+            );
+          }
+        }
+
+        // Prevent linking a person who already has a login account.
+        const existingAccount = await env.jcp_portal_db
+          .prepare(`
+            SELECT id
+            FROM users
+            WHERE person_id = ?
+          `)
+          .bind(personId ?? -1)
+          .first();
+
+        if (existingAccount) {
+          return Response.json(
+            { success: false, error: "This person is already linked to a login account." },
+            { status: 409 }
+          );
+        }
+
+        const statements = [];
+
+        if (createPerson) {
+          statements.push(
+            env.jcp_portal_db.prepare(`
+              INSERT INTO people (first_name, last_name, email, phone)
+              VALUES (?, ?, ?, ?)
+            `).bind(
+              body.first_name!.trim(),
+              body.last_name!.trim(),
+              approval.registration_email,
+              body.phone?.trim() || null
+            )
+          );
+        }
+
+        // Link the Better Auth login to the JCP person.
+        statements.push(
+          env.jcp_portal_db.prepare(`
+            INSERT INTO users (
+              person_id,
+              email,
+              auth_provider,
+              auth_subject,
+              is_active
+            )
+            SELECT
+              p.id,
+              ?,
+              'better-auth',
+              ?,
+              1
+            FROM people p
+            WHERE p.id = ?
+              AND p.is_active = 1
+          `).bind(
+            approval.registration_email,
+            approval.auth_user_id,
+            personId ?? -1
+          )
+        );
+
+        if (createPerson) {
+          // Resolve the new person ID using the unique registration email.
+          statements[statements.length - 1] =
+            env.jcp_portal_db.prepare(`
+              INSERT INTO users (
+                person_id,
+                email,
+                auth_provider,
+                auth_subject,
+                is_active
+              )
+              SELECT
+                p.id,
+                ?,
+                'better-auth',
+                ?,
+                1
+              FROM people p
+              WHERE LOWER(p.email) = LOWER(?)
+            `).bind(
+              approval.registration_email,
+              approval.auth_user_id,
+              approval.registration_email
+            );
+        }
+
+        // Assign the selected JCP role.
+        statements.push(
+          env.jcp_portal_db.prepare(`
+            INSERT INTO user_roles (user_id, role, assigned_by_user_id)
+            SELECT id, ?, ?
+            FROM users
+            WHERE auth_provider = 'better-auth'
+              AND auth_subject = ?
+          `).bind(role, authenticatedJcpUserId, approval.auth_user_id)
+        );
+
+        // Mark the registration approved and record the reviewer.
+        statements.push(
+          env.jcp_portal_db.prepare(`
+            UPDATE account_approvals
+            SET
+              status = 'approved',
+              person_id = (
+                SELECT person_id
+                FROM users
+                WHERE auth_provider = 'better-auth'
+                  AND auth_subject = ?
+              ),
+              reviewed_by_user_id = ?,
+              reviewed_at = CURRENT_TIMESTAMP,
+              updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+              AND status = 'pending_approval'
+              AND EXISTS (
+                SELECT 1
+                FROM user au
+                WHERE au.id = account_approvals.auth_user_id
+                  AND au.emailVerified = 1
+              )
+              AND EXISTS (
+                SELECT 1
+                FROM users u
+                INNER JOIN user_roles ur ON ur.user_id = u.id
+                WHERE u.auth_provider = 'better-auth'
+                  AND u.auth_subject = ?
+                  AND ur.role = ?
+              )
+          `).bind(
+            approval.auth_user_id,
+            authenticatedJcpUserId,
+            approvalId,
+            approval.auth_user_id,
+            role
+          )
+        );
+
+        const results = await env.jcp_portal_db.batch(statements);
+
+        const finalResult = results[results.length - 1];
+
+        if (!finalResult.success || finalResult.meta.changes !== 1) {
+          throw new Error("Approval could not be completed. Please refresh and try again.");
+        }
+
+        return Response.json({
+          success: true,
+          message: "Registration approved successfully.",
+        });
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
+
+        const conflict =
+          message.includes("UNIQUE constraint") ||
+          message.includes("UNIQUE failed");
+
+        return Response.json(
+          {
+            success: false,
+            error: conflict
+              ? "This person or login account is already linked. Refresh and review the registration."
+              : message,
+          },
+          { status: conflict ? 409 : 500 }
+        );
+      }
+    }
+
 
     // Retrieve all seasons
     if (path === "/api/seasons" && request.method === "GET") {
@@ -1261,6 +1712,15 @@ export default {
               p.is_active,
               p.created_at,
               p.updated_at,
+              u.id AS login_user_id,
+              u.email AS login_email,
+              u.is_active AS login_is_active,
+              CASE
+                WHEN u.id IS NULL THEN 'none'
+                WHEN u.is_active = 0 THEN 'inactive'
+                WHEN aa.status = 'pending_approval' THEN 'pending_approval'
+                ELSE 'active'
+              END AS login_status,
               COUNT(DISTINCT CASE
                 WHEN pta.is_active = 1 AND t.is_active = 1 THEN pta.id
               END) AS active_team_assignment_count,
@@ -1268,6 +1728,8 @@ export default {
                 WHEN paa.is_active = 1 AND s.is_active = 1 THEN paa.id
               END) AS active_area_rep_assignment_count
             FROM people p
+            LEFT JOIN users u ON u.person_id = p.id
+            LEFT JOIN account_approvals aa ON aa.auth_user_id = u.auth_subject
             LEFT JOIN person_team_assignments pta ON pta.person_id = p.id
             LEFT JOIN teams t ON t.id = pta.team_id
             LEFT JOIN person_area_assignments paa ON paa.person_id = p.id
@@ -1277,7 +1739,10 @@ export default {
                 ? = ''
                 OR p.first_name LIKE ?
                 OR p.last_name LIKE ?
+                OR (p.first_name || ' ' || p.last_name) LIKE ?
+                OR (p.last_name || ' ' || p.first_name) LIKE ?
                 OR COALESCE(p.email, '') LIKE ?
+                OR COALESCE(u.email, '') LIKE ?
               )
             GROUP BY p.id
             ORDER BY p.last_name, p.first_name
@@ -1285,6 +1750,9 @@ export default {
           .bind(
             includeInactive ? 1 : 0,
             search,
+            `%${search}%`,
+            `%${search}%`,
+            `%${search}%`,
             `%${search}%`,
             `%${search}%`,
             `%${search}%`
@@ -1346,6 +1814,78 @@ export default {
               : message,
           },
           { status: duplicateEmail ? 409 : 500 }
+        );
+      }
+    }
+
+    // Activate or deactivate a person's portal login without changing their People Directory profile.
+    const personLoginMatch = path.match(/^\/api\/people\/(\d+)\/login$/);
+    if (personLoginMatch && request.method === "PATCH") {
+      try {
+        const personId = Number(personLoginMatch[1]);
+        const body = await request.json<{ is_active?: boolean }>();
+        if (typeof body.is_active !== "boolean") {
+          return Response.json(
+            { success: false, error: "A valid login status is required." },
+            { status: 400 }
+          );
+        }
+
+        const linkedLogin = await env.jcp_portal_db
+          .prepare(`SELECT id, auth_subject, is_active FROM users WHERE person_id = ?`)
+          .bind(personId)
+          .first<{ id: number; auth_subject: string; is_active: number }>();
+
+        if (!linkedLogin) {
+          return Response.json(
+            { success: false, error: "This person does not have a linked login account." },
+            { status: 404 }
+          );
+        }
+
+        if (!body.is_active && linkedLogin.auth_subject === authenticatedAuthSubject) {
+          return Response.json(
+            { success: false, error: "You cannot deactivate your own login account." },
+            { status: 400 }
+          );
+        }
+
+        if (!body.is_active && linkedLogin.is_active === 1) {
+          const officerRole = await env.jcp_portal_db
+            .prepare(`SELECT 1 FROM user_roles WHERE user_id = ? AND role = 'league_officer' LIMIT 1`)
+            .bind(linkedLogin.id)
+            .first();
+          if (officerRole) {
+            const activeOfficerCount = await env.jcp_portal_db
+              .prepare(`SELECT COUNT(DISTINCT u.id) AS count
+                        FROM users u
+                        INNER JOIN user_roles ur ON ur.user_id = u.id
+                        WHERE u.is_active = 1 AND ur.role = 'league_officer'`)
+              .first<{ count: number }>();
+            if ((activeOfficerCount?.count ?? 0) <= 1) {
+              return Response.json(
+                { success: false, error: "The last active league officer login cannot be deactivated." },
+                { status: 409 }
+              );
+            }
+          }
+        }
+
+        const result = await env.jcp_portal_db
+          .prepare(`UPDATE users SET is_active = ? WHERE person_id = ?
+                    RETURNING id, person_id, email, is_active`)
+          .bind(body.is_active ? 1 : 0, personId)
+          .first();
+
+        return Response.json({
+          success: true,
+          login: result,
+          message: body.is_active ? "Login activated." : "Login deactivated."
+        });
+      } catch (error: unknown) {
+        return Response.json(
+          { success: false, error: error instanceof Error ? error.message : String(error) },
+          { status: 500 }
         );
       }
     }

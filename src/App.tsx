@@ -61,6 +61,18 @@ type Person = {
   is_active: number
   active_team_assignment_count: number
   active_area_rep_assignment_count: number
+  login_user_id?: number | null
+  login_email?: string | null
+  login_is_active?: number | null
+  login_status?: 'none' | 'pending_approval' | 'active' | 'inactive'
+}
+
+type AccountApproval = {
+  id: number
+  registration_name: string
+  registration_email: string
+  status: string
+  created_at: string
 }
 
 type TeamAssignment = {
@@ -88,7 +100,7 @@ type AreaAssignment = {
 
 function App() {
   const [page, setPage] = useState<'home' | 'admin'>('home')
-  const [adminSection, setAdminSection] = useState<'seasons' | 'areas' | 'divisions' | 'teams' | 'people'>('seasons')
+  const [adminSection, setAdminSection] = useState<'seasons' | 'areas' | 'divisions' | 'teams' | 'people' | 'approvals'>('seasons')
 
   // Season state
   const [seasons, setSeasons] = useState<Season[]>([])
@@ -143,6 +155,20 @@ function App() {
   const [people, setPeople] = useState<Person[]>([])
   const [peopleLoading, setPeopleLoading] = useState(false)
   const [peopleSearch, setPeopleSearch] = useState('')
+
+  // Account approval state
+  const [accountApprovals, setAccountApprovals] = useState<AccountApproval[]>([])
+  const [approvalsLoading, setApprovalsLoading] = useState(false)
+  const [selectedApprovalId, setSelectedApprovalId] = useState<number | null>(null)
+  const [approvalRole, setApprovalRole] = useState<'person' | 'area_rep' | 'league_officer'>('person')
+  const [approvalLinkMode, setApprovalLinkMode] = useState<'existing' | 'new'>('existing')
+  const [approvalPeopleSearch, setApprovalPeopleSearch] = useState('')
+  const [approvalPeople, setApprovalPeople] = useState<Person[]>([])
+  const [selectedApprovalPerson, setSelectedApprovalPerson] = useState<Person | null>(null)
+  const [approvalFirstName, setApprovalFirstName] = useState('')
+  const [approvalLastName, setApprovalLastName] = useState('')
+  const [approvalPhone, setApprovalPhone] = useState('')
+  const [approvalSaving, setApprovalSaving] = useState(false)
   const [peopleStatus, setPeopleStatus] = useState<'active' | 'inactive' | 'all'>('active')
   const [selectedPersonId, setSelectedPersonId] = useState<number | null>(null)
   const [selectedPerson, setSelectedPerson] = useState<Person | null>(null)
@@ -251,6 +277,120 @@ function App() {
     }
   }
 
+  async function loadAccountApprovals() {
+    setApprovalsLoading(true)
+    setError('')
+    try {
+      const response = await fetch('/api/account-approvals')
+      const data = await response.json()
+      if (!response.ok || !data.success) throw new Error(data.error || 'Unable to load account approvals.')
+      setAccountApprovals(data.registrations as AccountApproval[])
+      if (selectedApprovalId !== null && !(data.registrations as AccountApproval[]).some((item: AccountApproval) => item.id === selectedApprovalId)) {
+        setSelectedApprovalId(null)
+        setSelectedApprovalPerson(null)
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load account approvals.')
+    } finally {
+      setApprovalsLoading(false)
+    }
+  }
+
+  async function searchApprovalPeople(search: string) {
+    if (!search.trim()) {
+      setApprovalPeople([])
+      return
+    }
+    try {
+      const response = await fetch(`/api/people?search=${encodeURIComponent(search.trim())}`)
+      const data = await response.json()
+      if (!response.ok || !data.success) throw new Error(data.error || 'Unable to search people.')
+      setApprovalPeople(data.people as Person[])
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to search people.')
+    }
+  }
+
+  function selectRegistration(registration: AccountApproval) {
+    const parts = registration.registration_name.trim().split(/\s+/)
+    setSelectedApprovalId(registration.id)
+    setApprovalRole('person')
+    setApprovalLinkMode('existing')
+    setApprovalPeopleSearch('')
+    setApprovalPeople([])
+    setSelectedApprovalPerson(null)
+    setApprovalFirstName(parts.length > 1 ? parts.slice(0, -1).join(' ') : parts[0] || '')
+    setApprovalLastName(parts.length > 1 ? parts[parts.length - 1] : '')
+    setApprovalPhone('')
+  }
+
+  async function approveRegistration() {
+    const registration = accountApprovals.find(item => item.id === selectedApprovalId)
+    if (!registration || approvalSaving) return
+    if (approvalLinkMode === 'existing' && !selectedApprovalPerson) {
+      setError('Search for and select an existing person, or choose Create New Person.')
+      return
+    }
+    if (approvalLinkMode === 'new' && (!approvalFirstName.trim() || !approvalLastName.trim())) {
+      setError('Enter the first and last name for the new person profile.')
+      return
+    }
+    const personName = approvalLinkMode === 'existing'
+      ? `${selectedApprovalPerson?.first_name} ${selectedApprovalPerson?.last_name}`
+      : `${approvalFirstName.trim()} ${approvalLastName.trim()}`
+    if (!window.confirm(`Approve ${registration.registration_name} and link this login to ${personName} with the ${approvalRole.replace('_', ' ')} role?`)) return
+
+    setApprovalSaving(true)
+    setError('')
+    try {
+      const body = approvalLinkMode === 'existing'
+        ? { person_id: selectedApprovalPerson!.id, role: approvalRole }
+        : { first_name: approvalFirstName.trim(), last_name: approvalLastName.trim(), phone: approvalPhone.trim() || null, role: approvalRole }
+      const response = await fetch(`/api/account-approvals/${registration.id}/approve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      const data = await response.json()
+      if (!response.ok || !data.success) throw new Error(data.error || 'Unable to approve registration.')
+      setSelectedApprovalId(null)
+      setSelectedApprovalPerson(null)
+      setApprovalPeople([])
+      await loadAccountApprovals()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to approve registration.')
+    } finally {
+      setApprovalSaving(false)
+    }
+  }
+
+  async function rejectRegistration(registration: AccountApproval) {
+    const reason = window.prompt(`Optional reason for rejecting ${registration.registration_name}:`)
+    if (reason === null) return
+    if (reason.length > 1000) {
+      setError('The rejection reason cannot exceed 1,000 characters.')
+      return
+    }
+    if (!window.confirm(`Reject the registration for ${registration.registration_name}?`)) return
+    setError('')
+    try {
+      const response = await fetch(`/api/account-approvals/${registration.id}/reject`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: reason.trim() || null }),
+      })
+      const data = await response.json()
+      if (!response.ok || !data.success) throw new Error(data.error || 'Unable to reject registration.')
+      if (selectedApprovalId === registration.id) {
+        setSelectedApprovalId(null)
+        setSelectedApprovalPerson(null)
+      }
+      await loadAccountApprovals()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to reject registration.')
+    }
+  }
+
   async function loadPersonDetails(personId: number) {
     try {
       const response = await fetch(`/api/people/${personId}`)
@@ -312,6 +452,28 @@ function App() {
       setError(err instanceof Error ? err.message : 'Unable to save person.')
     } finally {
       setPersonSaving(false)
+    }
+  }
+
+  async function togglePersonLoginStatus(person: Person) {
+    if (!person.login_user_id || (person.login_status !== 'active' && person.login_status !== 'inactive')) return
+    const activating = person.login_status === 'inactive'
+    const action = activating ? 'reactivate' : 'deactivate'
+    const loginEmail = person.login_email || person.email || 'this account'
+    if (!window.confirm(`Are you sure you want to ${action} the portal login for ${person.first_name} ${person.last_name} (${loginEmail})? This will not change the person's People Directory status.`)) return
+    setError('')
+    try {
+      const response = await fetch(`/api/people/${person.id}/login`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ is_active: activating }),
+      })
+      const data = await response.json()
+      if (!response.ok || !data.success) throw new Error(data.error || `Unable to ${action} login.`)
+      await loadPeople()
+      if (selectedPersonId === person.id) await loadPersonDetails(person.id)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Unable to ${action} login.`)
     }
   }
 
@@ -443,6 +605,8 @@ function App() {
         void loadPeople()
         void loadDivisionData()
         void loadAreas()
+      } else if (adminSection === 'approvals') {
+        void loadAccountApprovals()
       }
     }
   }, [page, adminSection])
@@ -450,6 +614,12 @@ function App() {
   useEffect(() => {
     if (page === 'admin' && adminSection === 'people') void loadPeople()
   }, [peopleSearch, peopleStatus])
+
+  useEffect(() => {
+    if (page === 'admin' && adminSection === 'approvals' && approvalLinkMode === 'existing') {
+      void searchApprovalPeople(approvalPeopleSearch)
+    }
+  }, [page, adminSection, approvalLinkMode, approvalPeopleSearch])
 
   useEffect(() => {
     if (page === 'admin' && (adminSection === 'divisions' || adminSection === 'teams')) {
@@ -1074,6 +1244,13 @@ function App() {
           <span>♙</span> People
         </button>
 
+        <button
+          className={`nav-item ${adminSection === 'approvals' ? 'active' : ''}`}
+          onClick={() => setAdminSection('approvals')}
+        >
+          <span>✓</span> Account Approvals
+        </button>
+
 
         <button
           className={`nav-item ${adminSection === 'divisions' ? 'active' : ''}`}
@@ -1116,7 +1293,11 @@ function App() {
       ? 'Areas'
       : adminSection === 'divisions'
         ? 'Divisions'
-        : 'Teams'
+        : adminSection === 'teams'
+          ? 'Teams'
+          : adminSection === 'people'
+            ? 'People'
+            : 'Account Approvals'
 }
             </span>
             <h1>
@@ -1127,7 +1308,11 @@ function App() {
       ? 'Area Management'
       : adminSection === 'divisions'
         ? 'Division Management'
-        : 'Team Management'
+        : adminSection === 'teams'
+          ? 'Team Management'
+          : adminSection === 'people'
+            ? 'People Directory'
+            : 'Account Approvals'
 }
             </h1>
           </div>
@@ -1663,6 +1848,115 @@ function App() {
             </>
           )}
 
+          {/* ACCOUNT APPROVALS */}
+          {adminSection === 'approvals' && (
+            <>
+              <section className="admin-intro">
+                <div>
+                  <h2>Review New Account Registrations</h2>
+                  <p>Only registrations with verified email addresses appear here. Link each login to an existing person or create a new person profile.</p>
+                </div>
+                <button className="btn btn-gold add-season-btn" onClick={() => void loadAccountApprovals()} disabled={approvalsLoading}>
+                  {approvalsLoading ? 'Refreshing...' : 'Refresh'}
+                </button>
+              </section>
+              <section className="active-season-panel">
+                <div className="active-season-icon">✓</div>
+                <div>
+                  <span className="panel-label">REGISTRATION QUEUE</span>
+                  <h2>{accountApprovals.length} Pending Approval{accountApprovals.length === 1 ? '' : 's'}</h2>
+                  <p>Verified email addresses awaiting administrator review</p>
+                </div>
+              </section>
+              {approvalsLoading ? (
+                <p className="empty-message">Loading registrations...</p>
+              ) : accountApprovals.length === 0 ? (
+                <div className="empty-message">There are no verified registrations waiting for approval.</div>
+              ) : (
+                <section className="season-section">
+                  <div className="section-heading">
+                    <div><h2>Pending Registrations</h2><p>Select a registration to review and approve or reject it.</p></div>
+                  </div>
+                  <div className="season-list">
+                    {accountApprovals.map(registration => (
+                      <article className="season-card" key={registration.id} style={{ border: selectedApprovalId === registration.id ? '2px solid #c69a35' : undefined }}>
+                        <div className="season-details">
+                          <div className="season-name-row">
+                            <h3>{registration.registration_name}</h3>
+                            <span className="active-pill">EMAIL VERIFIED</span>
+                          </div>
+                          <p>{registration.registration_email}</p>
+                          <p>Registered {new Date(registration.created_at).toLocaleString()}</p>
+                        </div>
+                        <div className="season-actions">
+                          <button className="btn-small btn-outline" onClick={() => selectRegistration(registration)}>{selectedApprovalId === registration.id ? 'Selected' : 'Review'}</button>
+                          <button className="btn-small btn-outline" onClick={() => void rejectRegistration(registration)}>Reject</button>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                </section>
+              )}
+              {selectedApprovalId !== null && accountApprovals.some(item => item.id === selectedApprovalId) && (
+                <section className="season-section">
+                  <div className="section-heading">
+                    <div>
+                      <h2>Approve Registration</h2>
+                      <p>{accountApprovals.find(item => item.id === selectedApprovalId)?.registration_name} · {accountApprovals.find(item => item.id === selectedApprovalId)?.registration_email}</p>
+                    </div>
+                    <button className="btn-small btn-outline" onClick={() => { setSelectedApprovalId(null); setSelectedApprovalPerson(null); setApprovalPeople([]) }}>Cancel</button>
+                  </div>
+                  <label htmlFor="approval-role">JCP Portal Role</label>
+                  <select id="approval-role" value={approvalRole} onChange={event => setApprovalRole(event.target.value as 'person' | 'area_rep' | 'league_officer')}>
+                    <option value="person">Person</option>
+                    <option value="area_rep">Area Representative</option>
+                    <option value="league_officer">League Officer</option>
+                  </select>
+                  <div className="area-filter" style={{ marginTop: '18px' }}>
+                    <button type="button" className={`btn-small ${approvalLinkMode === 'existing' ? 'btn-activate' : 'btn-outline'}`} onClick={() => { setApprovalLinkMode('existing'); setSelectedApprovalPerson(null) }}>Link Existing Person</button>
+                    <button type="button" className={`btn-small ${approvalLinkMode === 'new' ? 'btn-activate' : 'btn-outline'}`} onClick={() => { setApprovalLinkMode('new'); setSelectedApprovalPerson(null) }}>Create New Person</button>
+                  </div>
+                  {approvalLinkMode === 'existing' ? (
+                    <div style={{ marginTop: '18px' }}>
+                      <label htmlFor="approval-person-search">Find Existing Person</label>
+                      <input id="approval-person-search" value={approvalPeopleSearch} onChange={event => { setApprovalPeopleSearch(event.target.value); setSelectedApprovalPerson(null) }} placeholder="Search by name or email" />
+                      {selectedApprovalPerson && <p className="form-note">Selected: {selectedApprovalPerson.first_name} {selectedApprovalPerson.last_name} · {selectedApprovalPerson.email || 'No email on profile'}</p>}
+                      {!selectedApprovalPerson && approvalPeopleSearch.trim() && (
+                        <div className="season-list" style={{ marginTop: '10px' }}>
+                          {approvalPeople.length === 0 ? <p className="empty-message">No matching active people found. You can create a new person profile instead.</p> : approvalPeople.map(person => (
+                            <article className="season-card" key={person.id}>
+                              <div className="season-details">
+                                <h3>{person.last_name}, {person.first_name}</h3>
+                                <p>{person.email || 'No email'}{person.phone ? ` · ${person.phone}` : ''}</p>
+                                {person.login_status === 'none' ? <p className="form-note">No login account — available to link</p> : <p className="form-note">Login: {person.login_status === 'active' ? 'Active' : person.login_status === 'inactive' ? 'Inactive' : 'Pending approval'} · {person.login_email || 'Email unavailable'}</p>}
+                              </div>
+                              <div className="season-actions"><button className="btn-small btn-outline" disabled={person.login_status !== 'none'} onClick={() => setSelectedApprovalPerson(person)}>{person.login_status === 'none' ? 'Select' : 'Already linked'}</button></div>
+                            </article>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div style={{ marginTop: '18px' }}>
+                      <label htmlFor="approval-first-name">First Name</label>
+                      <input id="approval-first-name" value={approvalFirstName} onChange={event => setApprovalFirstName(event.target.value)} required maxLength={100} />
+                      <label htmlFor="approval-last-name">Last Name</label>
+                      <input id="approval-last-name" value={approvalLastName} onChange={event => setApprovalLastName(event.target.value)} required maxLength={100} />
+                      <label htmlFor="approval-phone">Phone (Optional)</label>
+                      <input id="approval-phone" value={approvalPhone} onChange={event => setApprovalPhone(event.target.value)} maxLength={50} />
+                      <p className="form-note">The new person profile will use the verified registration email address.</p>
+                    </div>
+                  )}
+                  <div className="modal-actions" style={{ marginTop: '22px' }}>
+                    <button className="btn-small btn-save" onClick={() => void approveRegistration()} disabled={approvalSaving || (approvalLinkMode === 'existing' && !selectedApprovalPerson) || (approvalLinkMode === 'new' && (!approvalFirstName.trim() || !approvalLastName.trim()))}>
+                      {approvalSaving ? 'Approving...' : 'Approve Registration'}
+                    </button>
+                  </div>
+                </section>
+              )}
+            </>
+          )}
+
           {/* PEOPLE DIRECTORY */}
           {adminSection === 'people' && (
             <>
@@ -1709,12 +2003,18 @@ function App() {
                             {person.is_active === 1 ? <span className="active-pill">ACTIVE</span> : <span className="inactive-pill">INACTIVE</span>}
                           </div>
                           <p>{person.email || 'No email'}{person.phone ? ` · ${person.phone}` : ''}</p>
+                          <p>{person.login_status === 'none' ? 'No login account' : `Login: ${person.login_status === 'active' ? 'Active' : person.login_status === 'inactive' ? 'Inactive' : 'Pending approval'}${person.login_email ? ` · ${person.login_email}` : ''}`}</p>
                           <p>{person.active_team_assignment_count || 0} active team role(s) · {person.active_area_rep_assignment_count || 0} active Area Rep role(s)</p>
                         </div>
                         <div className="season-actions">
                           <button className="btn-small btn-outline" onClick={() => { setSelectedPersonId(person.id); void loadPersonDetails(person.id) }}>View</button>
                           <button className="btn-small btn-outline" onClick={() => openEditPersonForm(person)}>Edit</button>
                           <button className={`btn-small ${person.is_active === 1 ? 'btn-outline' : 'btn-activate'}`} onClick={() => void togglePersonStatus(person)}>{person.is_active === 1 ? 'Deactivate' : 'Activate'}</button>
+                          {person.login_status === 'active' || person.login_status === 'inactive' ? (
+                            <button className={`btn-small ${person.login_status === 'active' ? 'btn-outline' : 'btn-activate'}`} onClick={() => void togglePersonLoginStatus(person)}>
+                              {person.login_status === 'active' ? 'Deactivate Login' : 'Reactivate Login'}
+                            </button>
+                          ) : null}
                         </div>
                       </article>
                     ))}

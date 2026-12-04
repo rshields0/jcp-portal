@@ -21,7 +21,14 @@ export default function AuthGate({ children }: AuthGateProps) {
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
   const [accessStatus, setAccessStatus] = useState<
-    'checking' | 'approved' | 'pending' | 'error'
+    | 'checking'
+    | 'approved'
+    | 'pending'
+    | 'inactive'
+    | 'rejected'
+    | 'suspended'
+    | 'restricted'
+    | 'error'
   >('checking')
 
   useEffect(() => {
@@ -34,16 +41,46 @@ export default function AuthGate({ children }: AuthGateProps) {
       }
 
       try {
-        const response = await fetch('/api/seasons')
+        // /api/me reports account approval, login status, and roles separately.
+        // /api/seasons is officer-only, so it cannot be used to determine
+        // whether a non-officer account is still awaiting approval.
+        const response = await fetch('/api/me')
+        const result = await response.json() as {
+          success?: boolean
+          code?: string
+          error?: string
+          user?: { roles?: string[] }
+        }
 
         if (cancelled) return
 
-        if (response.ok) {
-          setAccessStatus('approved')
-        } else if (response.status === 403) {
-          setAccessStatus('pending')
-        } else {
-          setAccessStatus('error')
+        if (response.ok && result.success && result.user) {
+          setAccessStatus(
+            result.user.roles?.includes('league_officer')
+              ? 'approved'
+              : 'restricted'
+          )
+          return
+        }
+
+        switch (result.code) {
+          case 'PENDING_APPROVAL':
+            setAccessStatus('pending')
+            break
+          case 'LOGIN_DEACTIVATED':
+            setAccessStatus('inactive')
+            break
+          case 'ACCOUNT_REJECTED':
+            setAccessStatus('rejected')
+            break
+          case 'ACCOUNT_SUSPENDED':
+            setAccessStatus('suspended')
+            break
+          case 'ROLE_ACCESS_RESTRICTED':
+            setAccessStatus('restricted')
+            break
+          default:
+            setAccessStatus('error')
         }
       } catch {
         if (!cancelled) setAccessStatus('error')
@@ -134,20 +171,64 @@ export default function AuthGate({ children }: AuthGateProps) {
     )
   }
 
-  if (session && accessStatus === 'pending') {
+  if (
+    session &&
+    (
+      accessStatus === 'pending' ||
+      accessStatus === 'inactive' ||
+      accessStatus === 'rejected' ||
+      accessStatus === 'suspended' ||
+      accessStatus === 'restricted'
+    )
+  ) {
+    const accessMessages = {
+      pending: {
+        title: 'Registration Received',
+        paragraphs: [
+          'Your email has been verified, but your JCP Portal account has not yet been approved by a league officer.',
+          'You will be able to access the portal after your account has been reviewed and approved.',
+        ],
+      },
+      inactive: {
+        title: 'Portal Login Deactivated',
+        paragraphs: [
+          'Your JCP Portal login has been deactivated. Your People Directory profile and league assignments have not been changed.',
+          'Please contact a league officer if you believe this is an error.',
+        ],
+      },
+      rejected: {
+        title: 'Registration Not Approved',
+        paragraphs: [
+          'Your JCP Portal registration was not approved.',
+          'Please contact a league officer if you need more information or believe this decision was made in error.',
+        ],
+      },
+      suspended: {
+        title: 'Account Suspended',
+        paragraphs: [
+          'Your JCP Portal account has been suspended.',
+          'Please contact a league officer for assistance.',
+        ],
+      },
+      restricted: {
+        title: 'Account Approved',
+        paragraphs: [
+          'Your JCP Portal account is approved and active.',
+          'The current portal administration area is available only to league officers. Your account has not been given administrative permissions.',
+        ],
+      },
+    } as const
+
+    const currentMessage = accessMessages[accessStatus]
+
     return (
       <div className="auth-page">
         <div className="auth-card">
           <img src={jcpLogo} alt="JCP Soccer" className="auth-logo" />
-          <h1>Registration Received</h1>
-          <p>
-            Your email has been verified, but your JCP Portal account
-            has not yet been approved by a league officer.
-          </p>
-          <p>
-            You will be able to access the portal after your account
-            has been reviewed and approved.
-          </p>
+          <h1>{currentMessage.title}</h1>
+          {currentMessage.paragraphs.map((paragraph) => (
+            <p key={paragraph}>{paragraph}</p>
+          ))}
           <button className="auth-secondary" onClick={handleSignOut}>
             Sign Out
           </button>
