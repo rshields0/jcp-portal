@@ -87,6 +87,17 @@ type TeamAssignment = {
   area_name: string | null
 }
 
+type TeamCoachAssignment = {
+  assignment_id: number
+  person_id: number
+  team_id: number
+  role: 'Head Coach' | 'Assistant Coach'
+  is_active: number
+  first_name: string
+  last_name: string
+  email: string | null
+}
+
 type AreaAssignment = {
   assignment_id: number
   area_id: number
@@ -96,7 +107,26 @@ type AreaAssignment = {
   season_name: string
 }
 
+type VolunteerRole = {
+  id: number
+  code: string
+  name: string
+  description: string | null
+  is_active: number
+  sort_order: number
+}
 
+type PersonSeasonRole = {
+  assignment_id: number
+  person_id: number
+  season_id: number
+  volunteer_role_id: number
+  is_active: number
+  assigned_at: string
+  role_code: string
+  role_name: string
+  season_name: string
+}
 
 function App() {
   const [page, setPage] = useState<'home' | 'admin'>('home')
@@ -149,6 +179,12 @@ function App() {
   const [teamFilterDivision, setTeamFilterDivision] = useState('all')
   const [teamFilterArea, setTeamFilterArea] = useState('all')
   const [teamFilterStatus, setTeamFilterStatus] = useState<'active' | 'inactive' | 'all'>('active')
+  const [selectedTeam, setSelectedTeam] = useState<Team | null>(null)
+  const [teamCoachAssignments, setTeamCoachAssignments] = useState<TeamCoachAssignment[]>([])
+  const [teamCoachAssignmentsLoading, setTeamCoachAssignmentsLoading] = useState(false)
+  const [teamCoachPersonId, setTeamCoachPersonId] = useState('')
+  const [teamCoachRole, setTeamCoachRole] = useState<'Head Coach' | 'Assistant Coach'>('Head Coach')
+  const [teamCoachSaving, setTeamCoachSaving] = useState(false)
 
 
   // People Directory state
@@ -174,6 +210,11 @@ function App() {
   const [selectedPerson, setSelectedPerson] = useState<Person | null>(null)
   const [personTeamAssignments, setPersonTeamAssignments] = useState<TeamAssignment[]>([])
   const [personAreaAssignments, setPersonAreaAssignments] = useState<AreaAssignment[]>([])
+  const [personSeasonRoles, setPersonSeasonRoles] = useState<PersonSeasonRole[]>([])
+  const [volunteerRoles, setVolunteerRoles] = useState<VolunteerRole[]>([])
+  const [volunteerRoleId, setVolunteerRoleId] = useState('')
+  const [volunteerRoleSeasonId, setVolunteerRoleSeasonId] = useState('')
+  const [volunteerRoleSaving, setVolunteerRoleSaving] = useState(false)
   const [personFormOpen, setPersonFormOpen] = useState(false)
   const [editingPerson, setEditingPerson] = useState<Person | null>(null)
   const [personFirstName, setPersonFirstName] = useState('')
@@ -399,6 +440,11 @@ function App() {
       setSelectedPerson(data.person)
       setPersonTeamAssignments(data.team_assignments || [])
       setPersonAreaAssignments(data.area_assignments || [])
+      setPersonSeasonRoles(data.season_roles || [])
+      const rolesResponse = await fetch('/api/volunteer-roles')
+      const rolesData = await rolesResponse.json()
+      if (!rolesResponse.ok || !rolesData.success) throw new Error(rolesData.error || 'Unable to load volunteer roles.')
+      setVolunteerRoles(rolesData.roles || [])
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load person details.')
     }
@@ -535,6 +581,43 @@ function App() {
     }
   }
 
+  async function addVolunteerRole(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!selectedPersonId || !volunteerRoleId || !volunteerRoleSeasonId) return
+    setVolunteerRoleSaving(true)
+    try {
+      const response = await fetch(`/api/people/${selectedPersonId}/season-roles`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ volunteer_role_id: Number(volunteerRoleId), season_id: Number(volunteerRoleSeasonId) }),
+      })
+      const data = await response.json()
+      if (!response.ok || !data.success) throw new Error(data.error || 'Unable to add volunteer role.')
+      setVolunteerRoleId('')
+      await loadPersonDetails(selectedPersonId)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to add volunteer role.')
+    } finally {
+      setVolunteerRoleSaving(false)
+    }
+  }
+
+  async function toggleVolunteerRole(assignment: PersonSeasonRole) {
+    if (!selectedPersonId) return
+    try {
+      const response = await fetch(`/api/people/${selectedPersonId}/season-roles/${assignment.assignment_id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ is_active: assignment.is_active !== 1 }),
+      })
+      const data = await response.json()
+      if (!response.ok || !data.success) throw new Error(data.error || 'Unable to update volunteer role.')
+      await loadPersonDetails(selectedPersonId)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update volunteer role.')
+    }
+  }
+
   async function saveAreaRepAssignment(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!selectedPersonId || !areaAssignmentId || !areaAssignmentSeasonId) return
@@ -632,6 +715,23 @@ function App() {
       void loadTeams(selectedSeasonId)
     }
   }, [page, adminSection, selectedSeasonId])
+
+  // Refresh the selected person's details whenever the People section is entered.
+  // This keeps team assignments in sync with changes made from the Teams section.
+  useEffect(() => {
+    if (page === 'admin' && adminSection === 'people' && selectedPersonId !== null) {
+      void loadPersonDetails(selectedPersonId)
+    }
+  }, [page, adminSection])
+
+  // Refresh an open team's coaching staff whenever the Teams section is entered
+  // or the selected team changes. This keeps the team view in sync with edits
+  // made from the People Directory.
+  useEffect(() => {
+    if (page === 'admin' && adminSection === 'teams' && selectedTeam) {
+      void loadTeamCoachAssignments(selectedTeam.id)
+    }
+  }, [page, adminSection, selectedTeam?.id])
 
 
 
@@ -1080,6 +1180,72 @@ function App() {
       setError(err instanceof Error ? err.message : 'Unable to save team.')
     } finally {
       setTeamSaving(false)
+    }
+  }
+
+  async function loadTeamCoachAssignments(teamId: number) {
+    setTeamCoachAssignmentsLoading(true)
+    setError('')
+    try {
+      const response = await fetch(`/api/teams/${teamId}/assignments`)
+      const data = await response.json()
+      if (!response.ok || !data.success) throw new Error(data.error || 'Unable to load team coaches.')
+      setTeamCoachAssignments(data.assignments as TeamCoachAssignment[])
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load team coaches.')
+    } finally {
+      setTeamCoachAssignmentsLoading(false)
+    }
+  }
+
+  async function openTeamDetails(team: Team) {
+    setSelectedTeam(team)
+    setTeamCoachPersonId('')
+    await loadPeople()
+  }
+
+  async function addTeamCoach(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!selectedTeam || !teamCoachPersonId) return
+    setTeamCoachSaving(true)
+    setError('')
+    try {
+      const response = await fetch(`/api/people/${teamCoachPersonId}/team-assignments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ team_id: selectedTeam.id, role: teamCoachRole }),
+      })
+      const data = await response.json()
+      if (!response.ok || !data.success) throw new Error(data.error || 'Unable to assign coach.')
+      setTeamCoachPersonId('')
+      await Promise.all([
+        loadTeamCoachAssignments(selectedTeam.id),
+        loadPeople(),
+      ])
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to assign coach.')
+    } finally {
+      setTeamCoachSaving(false)
+    }
+  }
+
+  async function toggleTeamCoachAssignment(assignment: TeamCoachAssignment) {
+    if (!selectedTeam) return
+    const action = assignment.is_active === 1 ? 'deactivate' : 'reactivate'
+    try {
+      const response = await fetch(`/api/people/${assignment.person_id}/team-assignments/${assignment.assignment_id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ is_active: assignment.is_active !== 1 }),
+      })
+      const data = await response.json()
+      if (!response.ok || !data.success) throw new Error(data.error || `Unable to ${action} assignment.`)
+      await Promise.all([
+        loadTeamCoachAssignments(selectedTeam.id),
+        loadPeople(),
+      ])
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Unable to ${action} assignment.`)
     }
   }
 
@@ -1830,6 +1996,7 @@ function App() {
                           <p>{team.division_name} · {team.area_name}</p>
                         </div>
                         <div className="season-actions">
+                          <button className="btn-small btn-outline" onClick={() => void openTeamDetails(team)}>View Team</button>
                           <button className="btn-small btn-outline" onClick={() => openEditTeamForm(team)}>Edit</button>
                           <button
                             className={`btn-small ${team.is_active === 1 ? 'btn-outline' : 'btn-activate'}`}
@@ -1841,6 +2008,76 @@ function App() {
                       </article>
                     ))}
                   </div>
+                )}
+
+                {selectedTeam && (
+                  <section className="season-section" style={{ marginTop: '24px' }}>
+                    <div className="section-heading">
+                      <div>
+                        <h2>{selectedTeam.name}</h2>
+                        <p>{selectedTeam.division_name} · {selectedTeam.area_name} · {seasons.find(s => s.id === selectedTeam.season_id)?.name || 'Season'}</p>
+                      </div>
+                      <button className="btn-small btn-outline" onClick={() => { setSelectedTeam(null); setTeamCoachAssignments([]) }}>Close Team Details</button>
+                    </div>
+
+                    <div className="active-season-panel">
+                      <div className="active-season-icon">⚽</div>
+                      <div>
+                        <span className="panel-label">HEAD COACH</span>
+                        <h2>{teamCoachAssignments.some(a => a.role === 'Head Coach' && a.is_active === 1)
+                          ? teamCoachAssignments.filter(a => a.role === 'Head Coach' && a.is_active === 1).map(a => `${a.first_name} ${a.last_name}`).join(', ')
+                          : 'Head Coach Needed'}</h2>
+                        <p>{teamCoachAssignments.filter(a => a.role === 'Assistant Coach' && a.is_active === 1).length} active Assistant Coach(es)</p>
+                      </div>
+                    </div>
+
+                    <h3>Assign a Coach</h3>
+                    <form onSubmit={addTeamCoach} className="division-assignment-controls">
+                      <div>
+                        <label htmlFor="team-coach-person">Person</label>
+                        <select id="team-coach-person" value={teamCoachPersonId} onChange={e => setTeamCoachPersonId(e.target.value)} required>
+                          <option value="">Select an active person...</option>
+                          {people.filter(person => person.is_active === 1).map(person => (
+                            <option key={person.id} value={person.id}>{person.first_name} {person.last_name}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label htmlFor="team-coach-role">Team Position</label>
+                        <select id="team-coach-role" value={teamCoachRole} onChange={e => setTeamCoachRole(e.target.value as 'Head Coach' | 'Assistant Coach')}>
+                          <option value="Head Coach">Head Coach</option>
+                          <option value="Assistant Coach">Assistant Coach</option>
+                        </select>
+                      </div>
+                      <button className="btn-small btn-save" type="submit" disabled={teamCoachSaving || !teamCoachPersonId || selectedTeam.is_active !== 1}>
+                        {teamCoachSaving ? 'Assigning...' : 'Assign Coach'}
+                      </button>
+                    </form>
+                    {selectedTeam.is_active !== 1 && <p className="form-help">Reactivate this team before assigning coaches.</p>}
+
+                    <h3 style={{ marginTop: '24px' }}>Coaching Staff</h3>
+                    {teamCoachAssignmentsLoading ? <p className="empty-message">Loading coaching staff...</p> :
+                      teamCoachAssignments.length === 0 ? <p className="empty-message">No coaches assigned to this team yet.</p> : (
+                        <div className="season-list">
+                          {teamCoachAssignments.map(assignment => (
+                            <article className="season-card" key={assignment.assignment_id}>
+                              <div className="season-details">
+                                <div className="season-name-row">
+                                  <h3>{assignment.first_name} {assignment.last_name}</h3>
+                                  {assignment.is_active === 1 ? <span className="active-pill">ACTIVE</span> : <span className="inactive-pill">INACTIVE</span>}
+                                </div>
+                                <p>{assignment.role}{assignment.email ? ` · ${assignment.email}` : ''}</p>
+                              </div>
+                              <div className="season-actions">
+                                <button className={`btn-small ${assignment.is_active === 1 ? 'btn-outline' : 'btn-activate'}`} onClick={() => void toggleTeamCoachAssignment(assignment)}>
+                                  {assignment.is_active === 1 ? 'Deactivate' : 'Reactivate'}
+                                </button>
+                              </div>
+                            </article>
+                          ))}
+                        </div>
+                      )}
+                  </section>
                 )}
               </section>
 
@@ -2043,7 +2280,10 @@ function App() {
                     </div>
                     <div>
                       <label htmlFor="assignment-role">Role</label>
-                      <input id="assignment-role" value={assignmentRole} onChange={e => setAssignmentRole(e.target.value)} placeholder="Head Coach, Assistant Coach..." required />
+                      <select id="assignment-role" value={assignmentRole} onChange={e => setAssignmentRole(e.target.value)} required>
+                        <option value="Head Coach">Head Coach</option>
+                        <option value="Assistant Coach">Assistant Coach</option>
+                      </select>
                     </div>
                     <button className="btn-small btn-save" type="submit" disabled={teamAssignmentSaving || !assignmentTeamId || !assignmentRole.trim()}>{teamAssignmentSaving ? 'Adding...' : 'Add Team Role'}</button>
                   </form>
@@ -2057,6 +2297,40 @@ function App() {
                             <p>{a.role} · {a.division_name} · {a.area_name || 'No Area'} · {a.season_name}</p>
                           </div>
                           <div className="season-actions"><button className={`btn-small ${a.is_active === 1 ? 'btn-outline' : 'btn-activate'}`} onClick={() => void toggleTeamAssignment(a)}>{a.is_active === 1 ? 'Deactivate' : 'Reactivate'}</button></div>
+                        </article>
+                      ))}
+                    </div>
+                  )}
+
+                  <h3 style={{ marginTop: '28px' }}>Season Volunteer Roles</h3>
+                  <p className="form-help">Volunteer roles are tracked separately from team positions. Adding a Head Coach or Assistant Coach assignment automatically adds the Coach role for that season. The Coach role remains until an officer explicitly changes it.</p>
+                  <form onSubmit={addVolunteerRole} className="division-assignment-controls">
+                    <div>
+                      <label htmlFor="volunteer-role">Volunteer Role</label>
+                      <select id="volunteer-role" value={volunteerRoleId} onChange={e => setVolunteerRoleId(e.target.value)} required>
+                        <option value="">Select a role...</option>
+                        {volunteerRoles.filter(role => role.code !== 'area_rep').map(role => <option key={role.id} value={role.id}>{role.name}</option>)}
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="volunteer-role-season">Season</label>
+                      <select id="volunteer-role-season" value={volunteerRoleSeasonId} onChange={e => setVolunteerRoleSeasonId(e.target.value)} required>
+                        <option value="">Select a season...</option>
+                        {seasons.map(season => <option key={season.id} value={season.id}>{season.name}</option>)}
+                      </select>
+                    </div>
+                    <button className="btn-small btn-save" type="submit" disabled={volunteerRoleSaving || !volunteerRoleId || !volunteerRoleSeasonId}>{volunteerRoleSaving ? 'Adding...' : 'Add Volunteer Role'}</button>
+                  </form>
+
+                  {personSeasonRoles.length === 0 ? <p className="empty-message">No volunteer roles assigned yet.</p> : (
+                    <div className="season-list">
+                      {personSeasonRoles.map(role => (
+                        <article className="season-card" key={role.assignment_id}>
+                          <div className="season-details">
+                            <div className="season-name-row"><h3>{role.role_name}</h3>{role.is_active === 1 ? <span className="active-pill">ACTIVE</span> : <span className="inactive-pill">INACTIVE</span>}</div>
+                            <p>{role.season_name}</p>
+                          </div>
+                          <div className="season-actions"><button className={`btn-small ${role.is_active === 1 ? 'btn-outline' : 'btn-activate'}`} onClick={() => void toggleVolunteerRole(role)}>{role.is_active === 1 ? 'Deactivate' : 'Reactivate'}</button></div>
                         </article>
                       ))}
                     </div>
