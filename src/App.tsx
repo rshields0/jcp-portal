@@ -1,6 +1,8 @@
 
 import { useEffect, useState } from 'react'
+import type { FormEvent } from 'react'
 import jcpLogo from './assets/jcp-logo.jpg'
+import CompliancePortal from './CompliancePortal'
 import './App.css'
 
 type Season = {
@@ -107,6 +109,44 @@ type AreaAssignment = {
   season_name: string
 }
 
+type BlackoutTeam = {
+  team_id: number
+  team_name: string
+  season_id: number
+  season_name: string
+  division_name: string
+  area_id: number | null
+  area_name: string | null
+}
+
+type TeamBlackout = {
+  id: number
+  team_id: number
+  season_id: number
+  blackout_date: string
+  start_time: string | null
+  end_time: string | null
+  description: string | null
+  entered_by_person_id: number
+  entered_by_role: string
+  entered_by_name: string
+  team_name: string
+  division_name: string
+  area_id: number | null
+  area_name: string | null
+}
+
+type CurrentUser = {
+  id: number
+  person_id: number
+  name: string | null
+  roles: string[]
+  login_status: string
+  team_assignments: TeamAssignment[]
+  area_assignments: AreaAssignment[]
+  blackout_teams: BlackoutTeam[]
+}
+
 type VolunteerRole = {
   id: number
   code: string
@@ -129,8 +169,37 @@ type PersonSeasonRole = {
 }
 
 function App() {
-  const [page, setPage] = useState<'home' | 'admin'>('home')
-  const [adminSection, setAdminSection] = useState<'seasons' | 'areas' | 'divisions' | 'teams' | 'people' | 'approvals'>('seasons')
+  const [page, setPage] = useState<'home' | 'admin' | 'coach' | 'areaRep' | 'compliance'>('home')
+  const [adminSection, setAdminSection] = useState<'seasons' | 'areas' | 'divisions' | 'teams' | 'people' | 'approvals' | 'blackouts'>('seasons')
+  const [coachSection, setCoachSection] = useState<'home' | 'blackouts'>('home')
+  const [areaRepSection, setAreaRepSection] = useState<'home' | 'blackouts'>('home')
+  const [blackoutSeasonId, setBlackoutSeasonId] = useState('')
+  const [blackouts, setBlackouts] = useState<TeamBlackout[]>([])
+  const [blackoutsLoading, setBlackoutsLoading] = useState(false)
+  const [blackoutsError, setBlackoutsError] = useState('')
+  const [blackoutSaving, setBlackoutSaving] = useState(false)
+  const [blackoutView, setBlackoutView] = useState<'list' | 'calendar'>('list')
+  const [officerBlackoutAreaFilter, setOfficerBlackoutAreaFilter] = useState('')
+  const [officerBlackoutDivisionFilter, setOfficerBlackoutDivisionFilter] = useState('')
+  const [officerBlackoutTeamFilter, setOfficerBlackoutTeamFilter] = useState('')
+  const [officerAddAreaFilter, setOfficerAddAreaFilter] = useState('')
+  const [officerAddDivisionFilter, setOfficerAddDivisionFilter] = useState('')
+  const [officerAddTeamFilter, setOfficerAddTeamFilter] = useState('')
+  const [officerAddSelectedTeamIds, setOfficerAddSelectedTeamIds] = useState<number[]>([])
+  const [blackoutTeamId, setBlackoutTeamId] = useState('')
+  const [blackoutTeamIds, setBlackoutTeamIds] = useState<number[]>([])
+  const [blackoutDate, setBlackoutDate] = useState('')
+  const [blackoutDateRange, setBlackoutDateRange] = useState(false)
+  const [blackoutEndDate, setBlackoutEndDate] = useState('')
+  const [blackoutAllDay, setBlackoutAllDay] = useState(true)
+  const [blackoutStart, setBlackoutStart] = useState('')
+  const [blackoutEnd, setBlackoutEnd] = useState('')
+  const [blackoutDescription, setBlackoutDescription] = useState('')
+  const [editingBlackoutId, setEditingBlackoutId] = useState<number | null>(null)
+
+  const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null)
+  const [currentUserLoading, setCurrentUserLoading] = useState(false)
+  const [currentUserError, setCurrentUserError] = useState('')
 
   // Season state
   const [seasons, setSeasons] = useState<Season[]>([])
@@ -194,6 +263,7 @@ function App() {
 
   // Account approval state
   const [accountApprovals, setAccountApprovals] = useState<AccountApproval[]>([])
+  const [approvalsLoaded, setApprovalsLoaded] = useState(false)
   const [approvalsLoading, setApprovalsLoading] = useState(false)
   const [selectedApprovalId, setSelectedApprovalId] = useState<number | null>(null)
   const [approvalRole, setApprovalRole] = useState<'person' | 'area_rep' | 'league_officer'>('person')
@@ -211,6 +281,8 @@ function App() {
   const [personTeamAssignments, setPersonTeamAssignments] = useState<TeamAssignment[]>([])
   const [personAreaAssignments, setPersonAreaAssignments] = useState<AreaAssignment[]>([])
   const [personSeasonRoles, setPersonSeasonRoles] = useState<PersonSeasonRole[]>([])
+  const [personPortalRoles, setPersonPortalRoles] = useState<string[]>([])
+  const [portalRoleSaving, setPortalRoleSaving] = useState(false)
   const [volunteerRoles, setVolunteerRoles] = useState<VolunteerRole[]>([])
   const [volunteerRoleId, setVolunteerRoleId] = useState('')
   const [volunteerRoleSeasonId, setVolunteerRoleSeasonId] = useState('')
@@ -326,6 +398,7 @@ function App() {
       const data = await response.json()
       if (!response.ok || !data.success) throw new Error(data.error || 'Unable to load account approvals.')
       setAccountApprovals(data.registrations as AccountApproval[])
+      setApprovalsLoaded(true)
       if (selectedApprovalId !== null && !(data.registrations as AccountApproval[]).some((item: AccountApproval) => item.id === selectedApprovalId)) {
         setSelectedApprovalId(null)
         setSelectedApprovalPerson(null)
@@ -441,12 +514,34 @@ function App() {
       setPersonTeamAssignments(data.team_assignments || [])
       setPersonAreaAssignments(data.area_assignments || [])
       setPersonSeasonRoles(data.season_roles || [])
+      setPersonPortalRoles(data.portal_roles || [])
       const rolesResponse = await fetch('/api/volunteer-roles')
       const rolesData = await rolesResponse.json()
       if (!rolesResponse.ok || !rolesData.success) throw new Error(rolesData.error || 'Unable to load volunteer roles.')
       setVolunteerRoles(rolesData.roles || [])
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load person details.')
+    }
+  }
+
+  async function updateCompliancePortalRole(role: 'compliance_admin' | 'compliance_reviewer', assign: boolean) {
+    if (!selectedPersonId || portalRoleSaving) return
+    setPortalRoleSaving(true)
+    setError('')
+    try {
+      const response = await fetch(`/api/people/${selectedPersonId}/portal-roles${assign ? '' : `?role=${role}`}`, {
+        method: assign ? 'POST' : 'DELETE',
+        headers: assign ? { 'Content-Type': 'application/json' } : undefined,
+        body: assign ? JSON.stringify({ role }) : undefined,
+      })
+      const data = await response.json()
+      if (!response.ok || !data.success) throw new Error(data.error || 'Unable to update portal role.')
+      await loadPersonDetails(selectedPersonId)
+      await loadPeople()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update portal role.')
+    } finally {
+      setPortalRoleSaving(false)
     }
   }
 
@@ -470,7 +565,7 @@ function App() {
     setPersonFormOpen(true)
   }
 
-  async function savePerson(event: React.FormEvent<HTMLFormElement>) {
+  async function savePerson(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setPersonSaving(true)
     setError('')
@@ -542,7 +637,7 @@ function App() {
     }
   }
 
-  async function addTeamAssignment(event: React.FormEvent<HTMLFormElement>) {
+  async function addTeamAssignment(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!selectedPersonId || !assignmentTeamId || !assignmentRole.trim()) return
     setTeamAssignmentSaving(true)
@@ -581,7 +676,7 @@ function App() {
     }
   }
 
-  async function addVolunteerRole(event: React.FormEvent<HTMLFormElement>) {
+  async function addVolunteerRole(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!selectedPersonId || !volunteerRoleId || !volunteerRoleSeasonId) return
     setVolunteerRoleSaving(true)
@@ -618,7 +713,7 @@ function App() {
     }
   }
 
-  async function saveAreaRepAssignment(event: React.FormEvent<HTMLFormElement>) {
+  async function saveAreaRepAssignment(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!selectedPersonId || !areaAssignmentId || !areaAssignmentSeasonId) return
     setAreaAssignmentSaving(true)
@@ -673,8 +768,223 @@ function App() {
     }
   }
 
+  async function loadBlackouts(seasonId: string) {
+    if (!seasonId) { setBlackouts([]); return }
+    setBlackoutsLoading(true)
+    setBlackoutsError('')
+    try {
+      const response = await fetch(`/api/team-blackouts?season_id=${seasonId}`)
+      const data = await response.json()
+      if (!response.ok || !data.success) throw new Error(data.error || 'Unable to load team blackouts.')
+      setBlackouts(data.blackouts as TeamBlackout[])
+    } catch (err) {
+      setBlackoutsError(err instanceof Error ? err.message : 'Unable to load team blackouts.')
+    } finally { setBlackoutsLoading(false) }
+  }
+
+  function resetBlackoutForm() {
+    setEditingBlackoutId(null); setBlackoutTeamId(''); setBlackoutDate('')
+    setBlackoutTeamIds([])
+    setOfficerAddAreaFilter(''); setOfficerAddDivisionFilter(''); setOfficerAddTeamFilter('')
+    setOfficerAddSelectedTeamIds([])
+    setBlackoutDateRange(false); setBlackoutEndDate('')
+    setBlackoutAllDay(true); setBlackoutStart(''); setBlackoutEnd(''); setBlackoutDescription('')
+  }
+
+  async function saveBlackout(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const supportsMultiTeam = page === 'areaRep' || (page === 'admin' && adminSection === 'blackouts')
+    const selectedTeamIds = page === 'admin' && adminSection === 'blackouts'
+      ? officerAddSelectedTeamIds
+      : blackoutTeamIds
+    const teamIds = editingBlackoutId || !supportsMultiTeam
+      ? (blackoutTeamId ? [Number(blackoutTeamId)] : [])
+      : selectedTeamIds
+    if (!blackoutSeasonId || teamIds.length === 0 || !blackoutDate) {
+      if (page === 'areaRep' && teamIds.length === 0) {
+        setBlackoutsError('Select at least one team for this blackout.')
+      }
+      return
+    }
+    if (blackoutDateRange && (!blackoutEndDate || blackoutEndDate < blackoutDate)) {
+      setBlackoutsError('Please choose an end date that is on or after the start date.')
+      return
+    }
+    if (blackoutDateRange && !blackoutAllDay) {
+      setBlackoutsError('Date ranges can currently be entered as all-day blackouts. For specific hours, turn off Date range and select one date.')
+      return
+    }
+    const dates: string[] = []
+    if (blackoutDateRange && !editingBlackoutId) {
+      const cursor = new Date(`${blackoutDate}T12:00:00Z`)
+      const last = new Date(`${blackoutEndDate}T12:00:00Z`)
+      while (cursor <= last) {
+        dates.push(cursor.toISOString().slice(0, 10))
+        cursor.setUTCDate(cursor.getUTCDate() + 1)
+      }
+    } else {
+      dates.push(blackoutDate)
+    }
+
+    const originalEditedBlackout = editingBlackoutId
+      ? blackouts.find(item => item.id === editingBlackoutId)
+      : undefined
+    const duplicates = teamIds.flatMap(teamId => dates.flatMap(date => {
+      if (originalEditedBlackout?.team_id === teamId && originalEditedBlackout.blackout_date === date) return []
+      const existing = blackouts.find(item =>
+        item.team_id === teamId && item.blackout_date === date && item.id !== editingBlackoutId
+      )
+      return existing ? [existing] : []
+    }))
+    if (duplicates.length) {
+      const uniqueConflicts = [...new Map(duplicates.map(item => [
+        `${item.team_id}:${item.blackout_date}`,
+        `${item.team_name} — ${item.division_name} on ${new Date(`${item.blackout_date}T12:00:00`).toLocaleDateString()}`,
+      ])).values()]
+      setBlackoutsError(`A blackout already exists for: ${uniqueConflicts.join('; ')}. Remove that date or choose a different team or date.`)
+      return
+    }
+
+    setBlackoutSaving(true); setBlackoutsError('')
+    try {
+      for (const teamId of teamIds) {
+        for (const date of dates) {
+          const payload = {
+            team_id: teamId, season_id: Number(blackoutSeasonId), blackout_date: date,
+            start_time: blackoutAllDay ? null : blackoutStart, end_time: blackoutAllDay ? null : blackoutEnd,
+            description: blackoutDescription.trim() || null,
+          }
+          const response = await fetch(editingBlackoutId ? `/api/team-blackouts/${editingBlackoutId}` : '/api/team-blackouts', {
+            method: editingBlackoutId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+          })
+          const data = await response.json()
+          if (!response.ok || !data.success) {
+            if (response.status === 409) {
+              throw new Error(data.error || 'A blackout already exists for this team and date.')
+            }
+            const teamName = currentUser?.blackout_teams.find(team => team.team_id === teamId)?.team_name || `team ${teamId}`
+            throw new Error(data.error || `Unable to save blackout for ${teamName} on ${date}.`)
+          }
+        }
+      }
+      resetBlackoutForm(); await loadBlackouts(blackoutSeasonId)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to save blackout.'
+      setBlackoutsError(message.includes('already exists')
+        ? `${message} Check Existing Blackouts before retrying a multi-team or date-range submission.`
+        : `${message} If this was a date range, earlier dates may already have been saved; check Existing Blackouts before retrying.`)
+      await loadBlackouts(blackoutSeasonId)
+    } finally { setBlackoutSaving(false) }
+  }
+
+  function editBlackout(item: TeamBlackout) {
+    setEditingBlackoutId(item.id); setBlackoutTeamId(String(item.team_id)); setBlackoutDate(item.blackout_date)
+    setBlackoutTeamIds([item.team_id])
+    setBlackoutDateRange(false); setBlackoutEndDate('')
+    setBlackoutAllDay(!item.start_time); setBlackoutStart(item.start_time || ''); setBlackoutEnd(item.end_time || '')
+    setBlackoutDescription(item.description || '')
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+
+  function canManageBlackout(item: TeamBlackout) {
+    if (currentUser?.roles.includes('league_officer')) return true
+
+    const hasAreaAssignment = currentUser?.area_assignments.some(assignment =>
+      assignment.area_id === item.area_id && assignment.season_id === item.season_id
+    ) ?? false
+    const hasCoachAssignment = currentUser?.team_assignments.some(assignment =>
+      assignment.team_id === item.team_id &&
+      (assignment.role === 'Head Coach' || assignment.role === 'Assistant Coach')
+    ) ?? false
+
+    if (item.entered_by_role === 'head_coach' || item.entered_by_role === 'assistant_coach') {
+      return hasCoachAssignment || hasAreaAssignment
+    }
+    if (item.entered_by_role === 'area_rep') return hasAreaAssignment
+    return false
+  }
+
+  async function deleteBlackout(item: TeamBlackout) {
+    if (!window.confirm(`Delete the blackout for ${item.team_name} — ${item.division_name} on ${item.blackout_date}?`)) return
+    setBlackoutsError('')
+    try {
+      const response = await fetch(`/api/team-blackouts/${item.id}`, { method: 'DELETE' })
+      const data = await response.json()
+      if (!response.ok || !data.success) throw new Error(data.error || 'Unable to delete blackout.')
+      await loadBlackouts(blackoutSeasonId)
+    } catch (err) { setBlackoutsError(err instanceof Error ? err.message : 'Unable to delete blackout.') }
+  }
+
+  function exportOfficerBlackoutsCsv() {
+    const seasonName = currentUser?.blackout_teams.find(team => String(team.season_id) === blackoutSeasonId)?.season_name
+      || `Season ${blackoutSeasonId}`
+    const rows: string[][] = [
+      ['Division Name', 'Team', 'Date', 'Is All Day Exclusion', 'Not Before Time', 'Not After Time'],
+      ...filteredOfficerBlackouts.map(item => [
+        item.division_name,
+        item.team_name,
+        item.blackout_date,
+        item.start_time ? 'No' : 'Yes',
+        item.start_time || '',
+        item.end_time || '',
+      ]),
+    ]
+    const csv = '\uFEFF' + rows
+      .map(row => row.map(value => `"${value.replaceAll('"', '""')}"`).join(','))
+      .join('\r\n')
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    const safeSeasonName = seasonName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+    link.href = url
+    link.download = `jcp-team-blackouts-${safeSeasonName}-${new Date().toISOString().slice(0, 10)}.csv`
+    document.body.append(link)
+    link.click()
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 0)
+  }
+
+  async function loadCurrentUser() {
+    setCurrentUserLoading(true)
+    setCurrentUserError('')
+    try {
+      const response = await fetch('/api/me')
+      const data = await response.json()
+      if (!response.ok || !data.success || !data.user) {
+        throw new Error(data.error || 'Unable to load your JCP account information.')
+      }
+      setCurrentUser(data.user as CurrentUser)
+    } catch (err) {
+      setCurrentUserError(err instanceof Error ? err.message : 'Unable to load your JCP account information.')
+    } finally {
+      setCurrentUserLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if ((page === 'coach' || page === 'areaRep' || page === 'admin' || page === 'home') && !currentUser) void loadCurrentUser()
+  }, [page])
+
+  useEffect(() => {
+    if (!currentUser || !blackoutSeasonId) return
+    void loadBlackouts(blackoutSeasonId)
+  }, [currentUser, blackoutSeasonId])
+
+  useEffect(() => {
+    if (!currentUser) return
+    const seasonIds = page === 'areaRep'
+      ? currentUser.area_assignments.map(assignment => assignment.season_id)
+      : currentUser.blackout_teams.map(team => team.season_id)
+    if (seasonIds.length && !seasonIds.includes(Number(blackoutSeasonId))) {
+      setBlackoutSeasonId(String(seasonIds[0]))
+    }
+  }, [currentUser, page, blackoutSeasonId])
+
   useEffect(() => {
     if (page === 'admin') {
+      if (!approvalsLoaded || adminSection === 'approvals') {
+        void loadAccountApprovals()
+      }
       if (adminSection === 'seasons') {
         void loadSeasons()
       } else if (adminSection === 'areas') {
@@ -688,11 +998,9 @@ function App() {
         void loadPeople()
         void loadDivisionData()
         void loadAreas()
-      } else if (adminSection === 'approvals') {
-        void loadAccountApprovals()
       }
     }
-  }, [page, adminSection])
+  }, [page, adminSection, approvalsLoaded])
 
   useEffect(() => {
     if (page === 'admin' && adminSection === 'people') void loadPeople()
@@ -825,7 +1133,7 @@ function App() {
     setShowForm(true)
   }
 
-  async function saveSeason(event: React.FormEvent<HTMLFormElement>) {
+  async function saveSeason(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
 
     if (startDate && endDate && endDate < startDate) {
@@ -917,7 +1225,7 @@ function App() {
     setShowAreaForm(true)
   }
 
-  async function saveArea(event: React.FormEvent<HTMLFormElement>) {
+  async function saveArea(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
 
     setAreaSaving(true)
@@ -998,7 +1306,7 @@ function App() {
   }
 
   // Save a division
-  async function saveDivision(event: React.FormEvent<HTMLFormElement>) {
+  async function saveDivision(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setDivisionSaving(true)
     setError('')
@@ -1144,7 +1452,7 @@ function App() {
     setShowTeamForm(true)
   }
 
-  async function saveTeam(event: React.FormEvent<HTMLFormElement>) {
+  async function saveTeam(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!selectedSeasonId) {
       setError('Select a season before saving a team.')
@@ -1204,7 +1512,7 @@ function App() {
     await loadPeople()
   }
 
-  async function addTeamCoach(event: React.FormEvent<HTMLFormElement>) {
+  async function addTeamCoach(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!selectedTeam || !teamCoachPersonId) return
     setTeamCoachSaving(true)
@@ -1252,7 +1560,7 @@ function App() {
   async function toggleTeamStatus(team: Team) {
     const activating = team.is_active !== 1
     const action = activating ? 'activate' : 'deactivate'
-    if (!window.confirm(`Are you sure you want to ${action} "${team.name}"?`)) return
+    if (!window.confirm(`Are you sure you want to ${action} "${team.name} — ${team.division_name}"?`)) return
     setError('')
     try {
       const response = await fetch(`/api/teams/${team.id}`, {
@@ -1276,6 +1584,82 @@ function App() {
     (division) => division.division_is_active === 1 && division.season_is_active === 1
   )
   const activeAreas = areas.filter((area) => area.is_active === 1)
+  const areaRepBlackoutTeams = (currentUser?.blackout_teams || []).filter(team =>
+    currentUser?.area_assignments.some(assignment =>
+      assignment.area_id === team.area_id && assignment.season_id === team.season_id
+    )
+  )
+
+  const blackoutFilterTeamsById = new Map<number, {
+    team_id: number
+    team_name: string
+    season_id: number
+    division_name: string
+    area_id: number | null
+    area_name: string | null
+  }>()
+  for (const team of currentUser?.blackout_teams || []) {
+    if (String(team.season_id) === blackoutSeasonId) blackoutFilterTeamsById.set(team.team_id, team)
+  }
+  for (const item of blackouts) {
+    if (!blackoutFilterTeamsById.has(item.team_id)) {
+      blackoutFilterTeamsById.set(item.team_id, {
+        team_id: item.team_id,
+        team_name: item.team_name,
+        season_id: item.season_id,
+        division_name: item.division_name,
+        area_id: item.area_id,
+        area_name: item.area_name,
+      })
+    }
+  }
+  const officerBlackoutFilterTeams = [...blackoutFilterTeamsById.values()]
+    .filter(team => String(team.season_id) === blackoutSeasonId)
+  const teamsForAreaOptions = officerBlackoutFilterTeams.filter(team =>
+    (!officerBlackoutDivisionFilter || team.division_name === officerBlackoutDivisionFilter) &&
+    (!officerBlackoutTeamFilter || team.team_id === Number(officerBlackoutTeamFilter))
+  )
+  const blackoutAreaOptions = [...new Map(teamsForAreaOptions
+    .filter(team => team.area_id !== null && team.area_name !== null)
+    .map(team => [team.area_id!, { id: team.area_id!, name: team.area_name! }])).values()]
+    .sort((a, b) => a.name.localeCompare(b.name))
+  const teamsForDivisionOptions = officerBlackoutFilterTeams.filter(team =>
+    (!officerBlackoutAreaFilter || String(team.area_id) === officerBlackoutAreaFilter) &&
+    (!officerBlackoutTeamFilter || team.team_id === Number(officerBlackoutTeamFilter))
+  )
+  const blackoutDivisionOptions = [...new Set(teamsForDivisionOptions.map(team => team.division_name))]
+    .sort((a, b) => a.localeCompare(b))
+  const blackoutTeamOptions = officerBlackoutFilterTeams.filter(team =>
+    (!officerBlackoutAreaFilter || String(team.area_id) === officerBlackoutAreaFilter) &&
+    (!officerBlackoutDivisionFilter || team.division_name === officerBlackoutDivisionFilter)
+  ).sort((a, b) => a.team_name.localeCompare(b.team_name) || a.division_name.localeCompare(b.division_name))
+  const filteredOfficerBlackouts = blackouts.filter(item =>
+    (!officerBlackoutAreaFilter || String(item.area_id) === officerBlackoutAreaFilter) &&
+    (!officerBlackoutDivisionFilter || item.division_name === officerBlackoutDivisionFilter) &&
+    (!officerBlackoutTeamFilter || item.team_id === Number(officerBlackoutTeamFilter))
+  )
+
+  const officerAddBlackoutTeams = (currentUser?.blackout_teams || [])
+    .filter(team => String(team.season_id) === blackoutSeasonId)
+  const officerAddTeamsForAreaOptions = officerAddBlackoutTeams.filter(team =>
+    (!officerAddDivisionFilter || team.division_name === officerAddDivisionFilter) &&
+    (!officerAddTeamFilter || team.team_id === Number(officerAddTeamFilter))
+  )
+  const officerAddAreaOptions = [...new Map(officerAddTeamsForAreaOptions
+    .filter(team => team.area_id !== null && team.area_name !== null)
+    .map(team => [team.area_id!, { id: team.area_id!, name: team.area_name! }])).values()]
+    .sort((a, b) => a.name.localeCompare(b.name))
+  const officerAddTeamsForDivisionOptions = officerAddBlackoutTeams.filter(team =>
+    (!officerAddAreaFilter || String(team.area_id) === officerAddAreaFilter) &&
+    (!officerAddTeamFilter || team.team_id === Number(officerAddTeamFilter))
+  )
+  const officerAddDivisionOptions = [...new Set(officerAddTeamsForDivisionOptions.map(team => team.division_name))]
+    .sort((a, b) => a.localeCompare(b))
+  const officerAddTeamOptions = officerAddBlackoutTeams.filter(team =>
+    (!officerAddAreaFilter || String(team.area_id) === officerAddAreaFilter) &&
+    (!officerAddDivisionFilter || team.division_name === officerAddDivisionFilter)
+  ).sort((a, b) => a.team_name.localeCompare(b.team_name) || a.division_name.localeCompare(b.division_name))
+
   const filteredTeams = teams.filter((team) => {
     if (teamFilterStatus === 'active' && team.is_active !== 1) return false
     if (teamFilterStatus === 'inactive' && team.is_active === 1) return false
@@ -1330,32 +1714,66 @@ function App() {
           </section>
 
           <section className="portal-grid">
-            <div className="portal-card">
-              <div className="card-icon">⚽</div>
-              <h3>Coach Portal</h3>
-              <p>
-                Access your team information, submit schedule requests,
-                upload training certificates, and track your compliance.
-              </p>
-              <button className="btn btn-primary" disabled>
-                Coach Portal - Coming Soon
-              </button>
-            </div>
+            {(currentUser?.roles.includes('head_coach') ||
+              currentUser?.roles.includes('assistant_coach')) && (
+              <div className="portal-card">
+                <div className="card-icon">⚽</div>
+                <h3>Coach Portal</h3>
+                <p>
+                  Access your team information, submit schedule requests,
+                  upload training certificates, and track your compliance.
+                </p>
+                <button
+                  className="btn btn-primary"
+                  onClick={() => setPage('coach')}
+                >
+                  Open Coach Portal
+                </button>
+              </div>
+            )}
 
-            <div className="portal-card">
-              <div className="card-icon">🛡️</div>
-              <h3>Administrator Portal</h3>
-              <p>
-                Manage coaches, review compliance documents,
-                monitor requirements, and administer league operations.
-              </p>
-              <button
-                className="btn btn-gold"
-                onClick={() => setPage('admin')}
-              >
-                Open Administrator Portal
-              </button>
-            </div>
+            {currentUser?.roles.includes('area_rep') && (
+              <div className="portal-card">
+                <div className="card-icon">📍</div>
+                <h3>Area Rep Portal</h3>
+                <p>
+                  Review your assigned areas and manage blackout dates for
+                  every team within those areas.
+                </p>
+                <button
+                  className="btn btn-primary"
+                  onClick={() => setPage('areaRep')}
+                >
+                  Open Area Rep Portal
+                </button>
+              </div>
+            )}
+
+            {currentUser?.roles.includes('league_officer') && (
+              <div className="portal-card">
+                <div className="card-icon">🛡️</div>
+                <h3>League Officer Portal</h3>
+                <p>
+                  Manage coaches, review compliance documents,
+                  monitor requirements, and administer league operations.
+                </p>
+                <button
+                  className="btn btn-gold"
+                  onClick={() => setPage('admin')}
+                >
+                  Open League Officer Portal
+                </button>
+              </div>
+            )}
+
+            {currentUser && (
+              <div className="portal-card">
+                <div className="card-icon">✓</div>
+                <h3>Compliance Portal</h3>
+                <p>View and submit your season compliance requirements{currentUser.roles.includes('compliance_reviewer') || currentUser.roles.includes('compliance_admin') ? ', and review league submissions.' : '.'}</p>
+                <button className="btn btn-primary" onClick={() => setPage('compliance')}>Open Compliance Portal</button>
+              </div>
+            )}
           </section>
 
           <section className="resources-section">
@@ -1371,6 +1789,303 @@ function App() {
           <p>JCP Soccer League</p>
           <p>Building Better Players, Coaches, and Communities</p>
         </footer>
+      </div>
+    )
+  }
+
+  if (page === 'compliance') {
+    return <CompliancePortal name={currentUser?.name || null} roles={currentUser?.roles || []} onHome={() => setPage('home')} />
+  }
+
+  // Area Representative portal
+  if (page === 'areaRep') {
+    return (
+      <div className="admin-layout">
+        <aside className="admin-sidebar">
+          <div className="admin-brand">
+            <img src={jcpLogo} alt="JCP Soccer Logo" />
+            <div><strong>JCP SOCCER</strong><span>AREA REP PORTAL</span></div>
+          </div>
+          <div className="sidebar-label">AREA REP PORTAL</div>
+          <button className={`nav-item ${areaRepSection === 'home' ? 'active' : ''}`} onClick={() => setAreaRepSection('home')}>
+            <span>⌂</span> Home
+          </button>
+          <button className={`nav-item ${areaRepSection === 'blackouts' ? 'active' : ''}`} onClick={() => setAreaRepSection('blackouts')}>
+            <span>▦</span> Team Blackouts
+          </button>
+          <div className="sidebar-bottom">
+            <button className="nav-item" onClick={() => setPage('home')}>← Back to Home</button>
+          </div>
+        </aside>
+        <main className="admin-main">
+          <header className="admin-topbar">
+            <div>
+              <span className="breadcrumb">Area Rep Portal / {areaRepSection === 'home' ? 'Home' : 'Team Blackouts'}</span>
+              <h1>{areaRepSection === 'home' ? 'Area Rep Portal' : 'Team Blackouts'}</h1>
+            </div>
+            <div className="admin-user">{currentUser?.name || 'JCP Member'}</div>
+          </header>
+          <div className="admin-content">
+            {areaRepSection === 'home' ? (
+              <>
+                <section className="admin-intro"><div><h2>Welcome to the Area Rep Portal</h2><p>Manage blackout requests for teams in the areas assigned to you.</p></div></section>
+                <section className="season-section">
+                  <div className="section-heading"><div><h2>Your Assigned Areas</h2><p>You can manage blackout dates for every team in these areas for the assigned seasons.</p></div></div>
+                  {currentUserLoading ? <div className="empty-message">Loading your assignments...</div> : currentUserError ? <div className="error-message">{currentUserError}</div> : currentUser?.area_assignments.length ? (
+                    <div className="season-grid">{currentUser.area_assignments.map(a => <article className="season-card" key={a.assignment_id}><div className="season-details"><h3>{a.area_name}</h3><p>{a.season_name}</p></div></article>)}</div>
+                  ) : <div className="empty-message">No active Area Representative assignments are linked to your account.</div>}
+                </section>
+                <section className="season-section"><div className="section-heading"><div><h2>Area Rep Tools</h2><p>Manage blackout requests across your assigned areas.</p></div></div><article className="season-card"><div className="season-details"><h3>Team Blackouts</h3><p>View, add, edit, and delete blackout entries for teams in your assigned areas, subject to Area Rep permissions.</p></div><div className="season-actions"><button className="btn-small btn-outline" onClick={() => setAreaRepSection('blackouts')}>Open Team Blackouts</button></div></article></section>
+              </>
+            ) : (
+              <>
+                <section className="admin-intro">
+                  <div>
+                    <h2>Team Blackouts</h2>
+                    <p>Add blackout dates for one or more teams in your assigned areas and review existing entries.</p>
+                  </div>
+                </section>
+                <section className="season-section">
+                  <div className="section-heading">
+                    <div><h2>Blackout Schedule</h2><p>Entries take effect immediately. Date ranges create an all-day entry for each date and selected team.</p></div>
+                    <div className="season-actions">
+                      <select aria-label="Blackout season" value={blackoutSeasonId} onChange={event => { setBlackoutSeasonId(event.target.value); resetBlackoutForm() }}>
+                        {[...new Map((currentUser?.area_assignments || []).map(assignment => [assignment.season_id, { id: assignment.season_id, name: assignment.season_name }])).values()].map(season => <option key={season.id} value={season.id}>{season.name}</option>)}
+                      </select>
+                      <button className={`btn-small ${blackoutView === 'list' ? 'btn-gold' : 'btn-outline'}`} onClick={() => setBlackoutView('list')}>List</button>
+                      <button className={`btn-small ${blackoutView === 'calendar' ? 'btn-gold' : 'btn-outline'}`} onClick={() => setBlackoutView('calendar')}>Calendar</button>
+                    </div>
+                  </div>
+                  {blackoutsError && <div className="error-message">{blackoutsError}</div>}
+                  <form className="season-card" onSubmit={saveBlackout} style={{ display: 'grid', gap: 12 }}>
+                    <h3>{editingBlackoutId ? 'Edit Blackout' : 'Add Blackout'}</h3>
+                    <div className="form-group">
+                      <div className="season-name-row">
+                        <label>Teams for this blackout</label>
+                        {!editingBlackoutId && <div className="season-actions">
+                          <button className="btn-small btn-outline" type="button" onClick={() => setBlackoutTeamIds(areaRepBlackoutTeams.filter(team => String(team.season_id) === blackoutSeasonId).map(team => team.team_id))}>Select all</button>
+                          <button className="btn-small btn-outline" type="button" onClick={() => setBlackoutTeamIds([])}>Clear</button>
+                        </div>}
+                      </div>
+                      <div className="season-grid">
+                        {areaRepBlackoutTeams.filter(team => String(team.season_id) === blackoutSeasonId).map(team => (
+                          <label className="season-card" key={team.team_id} style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: editingBlackoutId ? 'default' : 'pointer' }}>
+                            <input
+                              type="checkbox"
+                              checked={editingBlackoutId ? Number(blackoutTeamId) === team.team_id : blackoutTeamIds.includes(team.team_id)}
+                              disabled={!!editingBlackoutId}
+                              onChange={event => setBlackoutTeamIds(selected => event.target.checked ? [...selected, team.team_id] : selected.filter(id => id !== team.team_id))}
+                            />
+                            <span><strong>{team.team_name}</strong><br />{team.division_name}{team.area_name ? ` · ${team.area_name}` : ''}</span>
+                          </label>
+                        ))}
+                      </div>
+                      {!areaRepBlackoutTeams.some(team => String(team.season_id) === blackoutSeasonId) && <div className="empty-message">No active teams are available for your Area Rep assignments in this season.</div>}
+                    </div>
+                    <div className="form-grid">
+                      <div className="form-group"><label>{blackoutDateRange && !editingBlackoutId ? 'Start date' : 'Date'}</label><input type="date" required value={blackoutDate} onChange={event => setBlackoutDate(event.target.value)} /></div>
+                      {blackoutDateRange && !editingBlackoutId && <div className="form-group"><label>End date</label><input type="date" required min={blackoutDate || undefined} value={blackoutEndDate} onChange={event => setBlackoutEndDate(event.target.value)} /></div>}
+                    </div>
+                    {!editingBlackoutId && <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}><input type="checkbox" checked={blackoutDateRange} onChange={event => { setBlackoutDateRange(event.target.checked); if (event.target.checked) setBlackoutAllDay(true) }} /> Date range (multiple all-day dates)</label>}
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}><input type="checkbox" checked={blackoutAllDay} onChange={event => setBlackoutAllDay(event.target.checked)} disabled={blackoutDateRange} /> All day</label>
+                    {!blackoutAllDay && <div className="form-grid"><div className="form-group"><label>Start time</label><input type="time" required value={blackoutStart} onChange={event => setBlackoutStart(event.target.value)} /></div><div className="form-group"><label>End time</label><input type="time" required value={blackoutEnd} onChange={event => setBlackoutEnd(event.target.value)} /></div></div>}
+                    <div className="form-group"><label>Description (optional)</label><input value={blackoutDescription} onChange={event => setBlackoutDescription(event.target.value)} placeholder="e.g. School event" /></div>
+                    <div className="season-actions"><button className="btn btn-gold" type="submit" disabled={blackoutSaving || !blackoutDate || (!editingBlackoutId && blackoutTeamIds.length === 0)}>{blackoutSaving ? 'Saving...' : editingBlackoutId ? 'Save Changes' : `Add Blackout${blackoutTeamIds.length > 1 ? ` to ${blackoutTeamIds.length} Teams` : ''}`}</button>{editingBlackoutId && <button className="btn-small btn-outline" type="button" onClick={resetBlackoutForm}>Cancel</button>}</div>
+                  </form>
+                </section>
+                <section className="season-section">
+                  <div className="section-heading"><div><h2>Existing Blackouts</h2><p>Entries within your assigned areas and seasons.</p></div></div>
+                  {blackoutsLoading ? <div className="empty-message">Loading blackouts...</div> : blackouts.length === 0 ? <div className="empty-message">No blackouts have been entered for this season.</div> : blackoutView === 'list' ? (
+                    <div className="season-list">{blackouts.map(item => <article className="season-card" key={item.id}><div className="season-details"><h3>{item.team_name} — {item.division_name} — {new Date(`${item.blackout_date}T12:00:00`).toLocaleDateString()}</h3><p>{item.start_time ? `${item.start_time}–${item.end_time}` : 'All day'}{item.description ? ` · ${item.description}` : ''}</p><p className="form-help">Entered by {item.entered_by_name} ({item.entered_by_role.replaceAll('_', ' ')})</p></div>{canManageBlackout(item) && <div className="season-actions"><button className="btn-small btn-outline" onClick={() => editBlackout(item)}>Edit</button><button className="btn-small btn-outline" onClick={() => void deleteBlackout(item)}>Delete</button></div>}</article>)}</div>
+                  ) : (
+                    <div className="season-grid">{Array.from(new Set(blackouts.map(item => item.blackout_date))).sort().map(date => <article className="season-card" key={date}><div className="season-details"><h3>{new Date(`${date}T12:00:00`).toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}</h3><ul>{blackouts.filter(item => item.blackout_date === date).map(item => <li key={item.id}><strong>{item.team_name} — {item.division_name}</strong> — {item.start_time ? `${item.start_time}–${item.end_time}` : 'All day'}{item.description ? ` · ${item.description}` : ''}</li>)}</ul></div></article>)}</div>
+                  )}
+                </section>
+              </>
+            )}
+          </div>
+        </main>
+      </div>
+    )
+  }
+
+  // Coach portal
+  if (page === 'coach') {
+    return (
+      <div className="admin-layout">
+        <aside className="admin-sidebar">
+          <div className="admin-brand">
+            <img src={jcpLogo} alt="JCP Soccer Logo" />
+            <div>
+              <strong>JCP SOCCER</strong>
+              <span>COACH PORTAL</span>
+            </div>
+          </div>
+          <div className="sidebar-label">COACH PORTAL</div>
+          <button
+            className={`nav-item ${coachSection === 'home' ? 'active' : ''}`}
+            onClick={() => setCoachSection('home')}
+          >
+            <span>⌂</span> Home
+          </button>
+          <button
+            className={`nav-item ${coachSection === 'blackouts' ? 'active' : ''}`}
+            onClick={() => setCoachSection('blackouts')}
+          >
+            <span>▦</span> Team Blackouts
+          </button>
+          <div className="sidebar-bottom">
+            <button className="nav-item" onClick={() => setPage('home')}>
+              ← Back to Home
+            </button>
+          </div>
+        </aside>
+        <main className="admin-main">
+          <header className="admin-topbar">
+            <div>
+              <span className="breadcrumb">
+                Coach Portal / {coachSection === 'home' ? 'Home' : 'Team Blackouts'}
+              </span>
+              <h1>{coachSection === 'home' ? 'Coach Portal' : 'Team Blackouts'}</h1>
+            </div>
+            <div className="admin-user">{currentUser?.name || 'JCP Member'}</div>
+          </header>
+          <div className="admin-content">
+            {coachSection === 'home' ? (
+              <>
+                <section className="admin-intro">
+                  <div>
+                    <h2>Welcome to the Coach Portal</h2>
+                    <p>
+                      Access your team information and manage requests for the
+                      teams you are assigned to.
+                    </p>
+                  </div>
+                </section>
+                <section className="season-section">
+                  <div className="section-heading">
+                    <div>
+                      <h2>Your Assignments</h2>
+                      <p>Active team and Area Representative assignments linked to your account.</p>
+                    </div>
+                  </div>
+                  {currentUserLoading ? (
+                    <div className="empty-message">Loading your assignments...</div>
+                  ) : currentUserError ? (
+                    <div className="error-message">{currentUserError}</div>
+                  ) : (
+                    <div className="season-grid">
+                      <article className="season-card">
+                        <div className="season-details">
+                          <h3>Teams</h3>
+                          {currentUser?.team_assignments.length ? (
+                            <ul>
+                              {currentUser.team_assignments.map((assignment) => (
+                                <li key={assignment.assignment_id}>
+                                  <strong>{assignment.team_name}</strong> — {assignment.division_name}, {assignment.season_name}
+                                  <span> ({assignment.role})</span>
+                                </li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <p>No active team assignments are linked to your account.</p>
+                          )}
+                        </div>
+                      </article>
+                      <article className="season-card">
+                        <div className="season-details">
+                          <h3>Area Representative</h3>
+                          {currentUser?.area_assignments.length ? (
+                            <ul>
+                              {currentUser.area_assignments.map((assignment) => (
+                                <li key={assignment.assignment_id}>
+                                  <strong>{assignment.area_name}</strong> — {assignment.season_name}
+                                </li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <p>No active Area Representative assignments are linked to your account.</p>
+                          )}
+                        </div>
+                      </article>
+                    </div>
+                  )}
+                </section>
+                <section className="season-section">
+                  <div className="section-heading">
+                    <div>
+                      <h2>Coach Tools</h2>
+                      <p>Select a tool from the menu to get started.</p>
+                    </div>
+                  </div>
+                  <article className="season-card">
+                    <div className="season-details">
+                      <h3>Team Blackouts</h3>
+                      <p>
+                        Submit dates and times when your team is unavailable to
+                        play. Blackout requests take effect immediately.
+                      </p>
+                    </div>
+                    <div className="season-actions">
+                      <button
+                        className="btn-small btn-outline"
+                        onClick={() => setCoachSection('blackouts')}
+                      >
+                        Open Team Blackouts
+                      </button>
+                    </div>
+                  </article>
+                </section>
+              </>
+            ) : (
+              <>
+                <section className="admin-intro">
+                  <div>
+                    <h2>Team Blackouts</h2>
+                    <p>
+                      Manage dates and times when your assigned team or teams
+                      are unavailable to play.
+                    </p>
+                  </div>
+                </section>
+                <section className="season-section">
+                  <div className="section-heading">
+                    <div><h2>Blackout Schedule</h2><p>Add unavailable dates and review existing entries.</p></div>
+                    <div className="season-actions">
+                      <select aria-label="Blackout season" value={blackoutSeasonId} onChange={e => { setBlackoutSeasonId(e.target.value); resetBlackoutForm() }}>
+                        {[...new Map((currentUser?.blackout_teams || []).map(t => [t.season_id, { id: t.season_id, name: t.season_name }])).values()].map(season => <option key={season.id} value={season.id}>{season.name}</option>)}
+                      </select>
+                      <button className={`btn-small ${blackoutView === 'list' ? 'btn-gold' : 'btn-outline'}`} onClick={() => setBlackoutView('list')}>List</button>
+                      <button className={`btn-small ${blackoutView === 'calendar' ? 'btn-gold' : 'btn-outline'}`} onClick={() => setBlackoutView('calendar')}>Calendar</button>
+                    </div>
+                  </div>
+                  {blackoutsError && <div className="error-message">{blackoutsError}</div>}
+                  <form className="season-card" onSubmit={saveBlackout} style={{ display: 'grid', gap: 12 }}>
+                    <h3>{editingBlackoutId ? 'Edit Blackout' : 'Add a Blackout'}</h3><p className="form-help">Use a date range for multiple all-day dates, or select one date and enter specific hours.</p>
+                    <div className="form-grid">
+                      <div className="form-group"><label>Team</label><select required value={blackoutTeamId} onChange={e => setBlackoutTeamId(e.target.value)}><option value="">Select a team...</option>{(currentUser?.blackout_teams || []).filter(t => String(t.season_id) === blackoutSeasonId).map(t => <option key={t.team_id} value={t.team_id}>{t.team_name} — {t.division_name}{t.area_name ? ` (${t.area_name})` : ''}</option>)}</select></div>
+                      <div className="form-group"><label>{blackoutDateRange && !editingBlackoutId ? 'Start date' : 'Date'}</label><input type="date" required value={blackoutDate} onChange={e => setBlackoutDate(e.target.value)} /></div>
+                      {blackoutDateRange && !editingBlackoutId && <div className="form-group"><label>End date</label><input type="date" required min={blackoutDate || undefined} value={blackoutEndDate} onChange={e => setBlackoutEndDate(e.target.value)} /></div>}
+                    </div>
+                    {!editingBlackoutId && <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}><input type="checkbox" checked={blackoutDateRange} onChange={e => { setBlackoutDateRange(e.target.checked); if (e.target.checked) setBlackoutAllDay(true) }} /> Date range (multiple all-day dates)</label>}
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}><input type="checkbox" checked={blackoutAllDay} onChange={e => setBlackoutAllDay(e.target.checked)} disabled={blackoutDateRange} /> All day</label>
+                    {!blackoutAllDay && <div className="form-grid"><div className="form-group"><label>Start time</label><input type="time" required value={blackoutStart} onChange={e => setBlackoutStart(e.target.value)} /></div><div className="form-group"><label>End time</label><input type="time" required value={blackoutEnd} onChange={e => setBlackoutEnd(e.target.value)} /></div></div>}
+                    <div className="form-group"><label>Description (optional)</label><input value={blackoutDescription} onChange={e => setBlackoutDescription(e.target.value)} placeholder="e.g. School event" /></div>
+                    <div className="season-actions"><button className="btn btn-gold" type="submit" disabled={blackoutSaving}>{blackoutSaving ? 'Saving...' : editingBlackoutId ? 'Save Changes' : 'Add Blackout'}</button>{editingBlackoutId && <button className="btn-small btn-outline" type="button" onClick={resetBlackoutForm}>Cancel</button>}</div>
+                  </form>
+                </section>
+                <section className="season-section">
+                  <div className="section-heading"><div><h2>Existing Blackouts</h2><p>Entries visible within your assigned teams and areas.</p></div></div>
+                  {blackoutsLoading ? <div className="empty-message">Loading blackouts...</div> : blackouts.length === 0 ? <div className="empty-message">No blackouts have been entered for this season.</div> : blackoutView === 'list' ? (
+                    <div className="season-list">{blackouts.map(item => <article className="season-card" key={item.id}><div className="season-details"><h3>{item.team_name} — {item.division_name} — {new Date(`${item.blackout_date}T12:00:00`).toLocaleDateString()}</h3><p>{item.start_time ? `${item.start_time}–${item.end_time}` : 'All day'}{item.description ? ` · ${item.description}` : ''}</p><p className="form-help">Entered by {item.entered_by_name} ({item.entered_by_role.replaceAll('_', ' ')})</p></div>{canManageBlackout(item) && <div className="season-actions"><button className="btn-small btn-outline" onClick={() => editBlackout(item)}>Edit</button><button className="btn-small btn-outline" onClick={() => void deleteBlackout(item)}>Delete</button></div>}</article>)}</div>
+                  ) : (
+                    <div className="season-grid">{Array.from(new Set(blackouts.map(item => item.blackout_date))).sort().map(date => <article className="season-card" key={date}><div className="season-details"><h3>{new Date(`${date}T12:00:00`).toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}</h3><ul>{blackouts.filter(item => item.blackout_date === date).map(item => <li key={item.id}><strong>{item.team_name} — {item.division_name}</strong> — {item.start_time ? `${item.start_time}–${item.end_time}` : 'All day'}</li>)}</ul></div></article>)}</div>
+                  )}
+                </section>
+              </>
+            )}
+          </div>
+        </main>
       </div>
     )
   }
@@ -1415,6 +2130,7 @@ function App() {
           onClick={() => setAdminSection('approvals')}
         >
           <span>✓</span> Account Approvals
+          {accountApprovals.length > 0 && <span className="approval-badge" aria-label={`${accountApprovals.length} pending approvals`}>{accountApprovals.length > 99 ? '99+' : accountApprovals.length}</span>}
         </button>
 
 
@@ -1431,6 +2147,13 @@ function App() {
           onClick={() => setAdminSection('teams')}
         >
           <span>⚽</span> Teams
+        </button>
+
+        <button
+          className={`nav-item ${adminSection === 'blackouts' ? 'active' : ''}`}
+          onClick={() => setAdminSection('blackouts')}
+        >
+          <span>▦</span> Team Blackouts
         </button>
 
         <button className="nav-item" disabled>
@@ -1461,9 +2184,11 @@ function App() {
         ? 'Divisions'
         : adminSection === 'teams'
           ? 'Teams'
-          : adminSection === 'people'
-            ? 'People'
-            : 'Account Approvals'
+          : adminSection === 'blackouts'
+            ? 'Team Blackouts'
+            : adminSection === 'people'
+              ? 'People'
+              : 'Account Approvals'
 }
             </span>
             <h1>
@@ -1476,9 +2201,11 @@ function App() {
         ? 'Division Management'
         : adminSection === 'teams'
           ? 'Team Management'
-          : adminSection === 'people'
-            ? 'People Directory'
-            : 'Account Approvals'
+          : adminSection === 'blackouts'
+            ? 'Team Blackouts'
+            : adminSection === 'people'
+              ? 'People Directory'
+              : 'Account Approvals'
 }
             </h1>
           </div>
@@ -2085,6 +2812,141 @@ function App() {
             </>
           )}
 
+          {/* LEAGUE-WIDE TEAM BLACKOUTS */}
+          {adminSection === 'blackouts' && (
+            <>
+              <section className="admin-intro">
+                <div>
+                  <h2>Manage Team Blackouts</h2>
+                  <p>League Officers can view, add, edit, and delete blackout entries for any team.</p>
+                </div>
+              </section>
+              <section className="season-section">
+                <div className="section-heading">
+                  <div><h2>Blackout Schedule</h2><p>Choose a season to review or update team availability.</p></div>
+                  <div className="season-actions">
+                    <select aria-label="Blackout season" value={blackoutSeasonId} onChange={event => { setBlackoutSeasonId(event.target.value); resetBlackoutForm(); setOfficerBlackoutAreaFilter(''); setOfficerBlackoutDivisionFilter(''); setOfficerBlackoutTeamFilter('') }}>
+                      {[...new Map((currentUser?.blackout_teams || []).map(team => [team.season_id, { id: team.season_id, name: team.season_name }])).values()].map(season => <option key={season.id} value={season.id}>{season.name}</option>)}
+                    </select>
+                    <button className={`btn-small ${blackoutView === 'list' ? 'btn-gold' : 'btn-outline'}`} onClick={() => setBlackoutView('list')}>List</button>
+                    <button className={`btn-small ${blackoutView === 'calendar' ? 'btn-gold' : 'btn-outline'}`} onClick={() => setBlackoutView('calendar')}>Calendar</button>
+                  </div>
+                </div>
+                {blackoutsError && <div className="error-message">{blackoutsError}</div>}
+                <form className="season-card" onSubmit={saveBlackout} style={{ display: 'grid', gap: 12 }}>
+                  <h3>{editingBlackoutId ? 'Edit Blackout' : 'Add a Blackout'}</h3>
+                  <p className="form-help">Use a date range for multiple all-day dates, or choose one date for a timed blackout.</p>
+                  {editingBlackoutId ? (
+                    <div className="form-group">
+                      <label>Team</label>
+                      <p className="form-note">{currentUser?.blackout_teams.find(team => team.team_id === Number(blackoutTeamId))?.team_name || 'Selected team'} — {currentUser?.blackout_teams.find(team => team.team_id === Number(blackoutTeamId))?.division_name || 'Division'}</p>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="form-grid">
+                        <div className="form-group">
+                          <label htmlFor="officer-add-area-filter">Area</label>
+                          <select id="officer-add-area-filter" value={officerAddAreaFilter} onChange={event => setOfficerAddAreaFilter(event.target.value)}>
+                            <option value="">All Areas</option>
+                            {officerAddAreaOptions.map(area => <option key={area.id} value={area.id}>{area.name}</option>)}
+                          </select>
+                        </div>
+                        <div className="form-group">
+                          <label htmlFor="officer-add-division-filter">Division</label>
+                          <select id="officer-add-division-filter" value={officerAddDivisionFilter} onChange={event => setOfficerAddDivisionFilter(event.target.value)}>
+                            <option value="">All Divisions</option>
+                            {officerAddDivisionOptions.map(division => <option key={division} value={division}>{division}</option>)}
+                          </select>
+                        </div>
+                        <div className="form-group">
+                          <label htmlFor="officer-add-team-filter">Team</label>
+                          <select id="officer-add-team-filter" value={officerAddTeamFilter} onChange={event => setOfficerAddTeamFilter(event.target.value)}>
+                            <option value="">All Teams</option>
+                            {officerAddTeamOptions.map(team => <option key={team.team_id} value={team.team_id}>{team.team_name} — {team.division_name}</option>)}
+                          </select>
+                        </div>
+                      </div>
+                      <div className="form-group">
+                        <div className="season-name-row">
+                          <label>Select one or more teams</label>
+                          <div className="season-actions">
+                            <button className="btn-small btn-outline" type="button" onClick={() => setOfficerAddSelectedTeamIds(selected => [...new Set([...selected, ...officerAddTeamOptions.map(team => team.team_id)])])}>Select all visible</button>
+                            <button className="btn-small btn-outline" type="button" onClick={() => setOfficerAddSelectedTeamIds([])}>Clear selection</button>
+                          </div>
+                        </div>
+                        <div className="season-grid">
+                          {officerAddTeamOptions.map(team => (
+                            <label className="season-card" key={team.team_id} style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer' }}>
+                              <input
+                                type="checkbox"
+                                checked={officerAddSelectedTeamIds.includes(team.team_id)}
+                                onChange={event => setOfficerAddSelectedTeamIds(selected => event.target.checked
+                                  ? selected.includes(team.team_id) ? selected : [...selected, team.team_id]
+                                  : selected.filter(id => id !== team.team_id))}
+                              />
+                              <span><strong>{team.team_name} — {team.division_name}</strong><br />{team.area_name}</span>
+                            </label>
+                          ))}
+                        </div>
+                        {officerAddTeamOptions.length === 0 && <div className="empty-message">No teams match the selected filters for this season.</div>}
+                        <p className="form-note">{officerAddSelectedTeamIds.length} team{officerAddSelectedTeamIds.length === 1 ? '' : 's'} selected</p>
+                      </div>
+                    </>
+                  )}
+                  <div className="form-grid">
+                    <div className="form-group"><label>{blackoutDateRange && !editingBlackoutId ? 'Start date' : 'Date'}</label><input type="date" required value={blackoutDate} onChange={event => setBlackoutDate(event.target.value)} /></div>
+                    {blackoutDateRange && !editingBlackoutId && <div className="form-group"><label>End date</label><input type="date" required min={blackoutDate || undefined} value={blackoutEndDate} onChange={event => setBlackoutEndDate(event.target.value)} /></div>}
+                  </div>
+                  {!editingBlackoutId && <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}><input type="checkbox" checked={blackoutDateRange} onChange={event => { setBlackoutDateRange(event.target.checked); if (event.target.checked) setBlackoutAllDay(true) }} /> Date range (multiple all-day dates)</label>}
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}><input type="checkbox" checked={blackoutAllDay} onChange={event => setBlackoutAllDay(event.target.checked)} disabled={blackoutDateRange} /> All day</label>
+                  {!blackoutAllDay && <div className="form-grid"><div className="form-group"><label>Start time</label><input type="time" required value={blackoutStart} onChange={event => setBlackoutStart(event.target.value)} /></div><div className="form-group"><label>End time</label><input type="time" required value={blackoutEnd} onChange={event => setBlackoutEnd(event.target.value)} /></div></div>}
+                  <div className="form-group"><label>Description (optional)</label><input value={blackoutDescription} onChange={event => setBlackoutDescription(event.target.value)} placeholder="e.g. School event" /></div>
+                  <div className="season-actions"><button className="btn btn-gold" type="submit" disabled={blackoutSaving || !blackoutDate || (!editingBlackoutId && officerAddSelectedTeamIds.length === 0)}>{blackoutSaving ? 'Saving...' : editingBlackoutId ? 'Save Changes' : `Add Blackout${officerAddSelectedTeamIds.length > 1 ? ` to ${officerAddSelectedTeamIds.length} Teams` : ''}`}</button>{editingBlackoutId && <button className="btn-small btn-outline" type="button" onClick={resetBlackoutForm}>Cancel</button>}</div>
+                </form>
+              </section>
+              <section className="season-section">
+                <div className="section-heading">
+                  <div><h2>Existing Blackouts</h2><p>All entries for teams in the selected season.</p></div>
+                  <div className="season-actions">
+                    <span className="form-help">{filteredOfficerBlackouts.length} matching entries</span>
+                    <button className="btn-small btn-outline" type="button" onClick={exportOfficerBlackoutsCsv} disabled={blackoutsLoading || filteredOfficerBlackouts.length === 0}>Export CSV</button>
+                  </div>
+                </div>
+                <div className="form-grid" style={{ marginBottom: 16 }}>
+                  <div className="form-group">
+                    <label htmlFor="officer-blackout-area-filter">Area</label>
+                    <select id="officer-blackout-area-filter" value={officerBlackoutAreaFilter} onChange={event => setOfficerBlackoutAreaFilter(event.target.value)}>
+                      <option value="">All Areas</option>
+                      {blackoutAreaOptions.map(area => <option key={area.id} value={area.id}>{area.name}</option>)}
+                    </select>
+                  </div>
+                  <div className="form-group">
+                    <label htmlFor="officer-blackout-division-filter">Division</label>
+                    <select id="officer-blackout-division-filter" value={officerBlackoutDivisionFilter} onChange={event => setOfficerBlackoutDivisionFilter(event.target.value)}>
+                      <option value="">All Divisions</option>
+                      {blackoutDivisionOptions.map(division => <option key={division} value={division}>{division}</option>)}
+                    </select>
+                  </div>
+                  <div className="form-group">
+                    <label htmlFor="officer-blackout-team-filter">Team</label>
+                    <select id="officer-blackout-team-filter" value={officerBlackoutTeamFilter} onChange={event => setOfficerBlackoutTeamFilter(event.target.value)}>
+                      <option value="">All Teams</option>
+                      {blackoutTeamOptions.map(team => <option key={team.team_id} value={team.team_id}>{team.team_name} — {team.division_name}</option>)}
+                    </select>
+                  </div>
+                  <div className="form-group" style={{ alignSelf: 'end' }}>
+                    <button type="button" className="btn-small btn-outline" onClick={() => { setOfficerBlackoutAreaFilter(''); setOfficerBlackoutDivisionFilter(''); setOfficerBlackoutTeamFilter('') }}>Clear Filters</button>
+                  </div>
+                </div>
+                {blackoutsLoading ? <div className="empty-message">Loading blackouts...</div> : blackouts.length === 0 ? <div className="empty-message">No blackouts have been entered for this season.</div> : filteredOfficerBlackouts.length === 0 ? <div className="empty-message">No blackouts match the selected filters.</div> : blackoutView === 'list' ? (
+                  <div className="season-list">{filteredOfficerBlackouts.map(item => <article className="season-card" key={item.id}><div className="season-details"><h3>{item.team_name} — {item.division_name} — {new Date(`${item.blackout_date}T12:00:00`).toLocaleDateString()}</h3><p>{item.start_time ? `${item.start_time}–${item.end_time}` : 'All day'}{item.description ? ` · ${item.description}` : ''}</p><p className="form-help">Entered by {item.entered_by_name} ({item.entered_by_role.replaceAll('_', ' ')})</p></div>{canManageBlackout(item) && <div className="season-actions"><button className="btn-small btn-outline" onClick={() => editBlackout(item)}>Edit</button><button className="btn-small btn-outline" onClick={() => void deleteBlackout(item)}>Delete</button></div>}</article>)}</div>
+                ) : (
+                  <div className="season-grid">{Array.from(new Set(filteredOfficerBlackouts.map(item => item.blackout_date))).sort().map(date => <article className="season-card" key={date}><div className="season-details"><h3>{new Date(`${date}T12:00:00`).toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}</h3><ul>{filteredOfficerBlackouts.filter(item => item.blackout_date === date).map(item => <li key={item.id}><strong>{item.team_name} — {item.division_name}</strong> — {item.start_time ? `${item.start_time}–${item.end_time}` : 'All day'}{item.description ? ` · ${item.description}` : ''}</li>)}</ul></div></article>)}</div>
+                )}
+              </section>
+            </>
+          )}
+
           {/* ACCOUNT APPROVALS */}
           {adminSection === 'approvals' && (
             <>
@@ -2270,6 +3132,21 @@ function App() {
                   </div>
 
                   <h3>Team Assignments</h3>
+                  <h3 style={{ marginTop: '28px' }}>Compliance Portal Roles</h3>
+                  <p className="form-help">These persistent roles apply to the linked portal login and are managed by League Officers.</p>
+                  {!selectedPerson.login_user_id ? <p className="empty-message">Link an approved login to this person before assigning a compliance role.</p> : (
+                    <div className="season-list">
+                      {(['compliance_admin', 'compliance_reviewer'] as const).map(role => {
+                        const assigned = personPortalRoles.includes(role)
+                        return <article className="season-card" key={role}>
+                          <div className="season-details"><h3>{role === 'compliance_admin' ? 'Compliance Admin' : 'Compliance Reviewer'}</h3><p>{role === 'compliance_admin' ? 'League-wide review and compliance requirement management.' : 'League-wide compliance review.'}</p></div>
+                          <div className="season-actions"><button className={`btn-small ${assigned ? 'btn-outline' : 'btn-activate'}`} disabled={portalRoleSaving || selectedPerson.login_is_active !== 1} onClick={() => void updateCompliancePortalRole(role, !assigned)}>{assigned ? 'Remove Role' : 'Assign Role'}</button></div>
+                        </article>
+                      })}
+                    </div>
+                  )}
+
+                  <h3 style={{ marginTop: '28px' }}>Team Assignments</h3>
                   <form onSubmit={addTeamAssignment} className="division-assignment-controls">
                     <div>
                       <label htmlFor="assignment-team">Add to team</label>

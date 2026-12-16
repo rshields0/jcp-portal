@@ -1,4 +1,5 @@
 import { createAuth } from "./auth.js";
+import { handleComplianceApi } from "./compliance.js";
 
 
 export default {
@@ -116,35 +117,165 @@ export default {
       authenticatedPersonId = jcpUser.person_id;
       authenticatedPersonName = [jcpUser.first_name, jcpUser.last_name].filter(Boolean).join(" ") || null;
 
-      // All currently implemented management APIs are officer-only. Approved
-      // Person and Area Rep accounts can call /api/me while their scoped portal
-      // features are being implemented; they are never misreported as pending.
-      if (path !== "/api/me" && !authenticatedJcpRoles.includes("league_officer")) {
+      // Blackout endpoints have their own team/area-scoped authorization.
+      // All other management APIs remain League Officer-only.
+      const isBlackoutApi =
+        path === "/api/team-blackouts" ||
+        path.startsWith("/api/team-blackouts/");
+      const isComplianceApi =
+        path === "/api/compliance" || path.startsWith("/api/compliance/");
+      const hasComplianceRole = authenticatedJcpRoles.includes("compliance_admin") ||
+        authenticatedJcpRoles.includes("compliance_reviewer");
+      const isComplianceSelfApi =
+        path === "/api/compliance/my-records" ||
+        (request.method === "GET" && (
+          path === "/api/compliance/seasons" ||
+          path === "/api/compliance/role-catalog" ||
+          path === "/api/compliance/requirements"
+        ));
+
+      if (
+        path !== "/api/me" &&
+        !isBlackoutApi &&
+        !(isComplianceApi && (hasComplianceRole || isComplianceSelfApi)) &&
+        !authenticatedJcpRoles.includes("league_officer")
+      ) {
+        return Response.json(
+        {
+          success: false,
+          code: "ROLE_ACCESS_RESTRICTED",
+          error: "Your JCP Portal account is approved and active, but this area is currently available only to league officers.",
+        },
+        { status: 403 }
+      );
+        }
+    }
+
+    // Return the signed-in user's JCP account, roles, and active assignments.
+    if (path === "/api/me" && request.method === "GET") {
+      try {
+        const teamAssignments = await env.jcp_portal_db
+          .prepare(`
+            SELECT
+              pta.id AS assignment_id,
+              pta.team_id,
+              pta.role,
+              t.name AS team_name,
+              t.season_id,
+              s.name AS season_name,
+              d.name AS division_name,
+              a.name AS area_name
+            FROM person_team_assignments pta
+            JOIN teams t ON t.id = pta.team_id
+            JOIN seasons s ON s.id = t.season_id
+            JOIN divisions d ON d.id = t.division_id
+            LEFT JOIN areas a ON a.id = t.area_id
+            WHERE pta.person_id = ?
+              AND pta.is_active = 1
+            ORDER BY s.start_date DESC, d.sort_order, t.name, pta.role
+          `)
+          .bind(authenticatedPersonId)
+          .all();
+
+        const areaAssignments = await env.jcp_portal_db
+          .prepare(`
+            SELECT
+              paa.id AS assignment_id,
+              paa.area_id,
+              paa.season_id,
+              paa.is_active,
+              a.name AS area_name,
+              s.name AS season_name
+            FROM person_area_assignments paa
+            JOIN areas a ON a.id = paa.area_id
+            JOIN seasons s ON s.id = paa.season_id
+            WHERE paa.person_id = ?
+              AND paa.is_active = 1
+            ORDER BY s.start_date DESC, a.name
+          `)
+          .bind(authenticatedPersonId)
+          .all();
+
+        const blackoutTeams = await env.jcp_portal_db
+          .prepare(`
+            SELECT DISTINCT
+              t.id AS team_id,
+              t.name AS team_name,
+              t.season_id,
+              s.name AS season_name,
+              d.name AS division_name,
+              t.area_id,
+              a.name AS area_name
+            FROM teams t
+            JOIN seasons s ON s.id = t.season_id
+            JOIN divisions d ON d.id = t.division_id
+            LEFT JOIN areas a ON a.id = t.area_id
+            WHERE t.is_active = 1
+              AND (
+                EXISTS (
+                  SELECT 1 FROM person_team_assignments pta
+                  WHERE pta.person_id = ? AND pta.team_id = t.id AND pta.is_active = 1
+                )
+                OR EXISTS (
+                  SELECT 1 FROM person_area_assignments paa
+                  WHERE paa.person_id = ? AND paa.area_id = t.area_id
+                    AND paa.season_id = t.season_id AND paa.is_active = 1
+                )
+                OR ? = 1
+              )
+            ORDER BY s.start_date DESC, d.sort_order, t.name
+          `)
+          .bind(
+            authenticatedPersonId,
+            authenticatedPersonId,
+            authenticatedJcpRoles.includes("league_officer") ? 1 : 0
+          )
+          .all();
+
+        // Active team positions grant access to the Coach Portal. Area Rep
+        // access continues to require its explicit portal role.
+        const coachPortalRoles = (teamAssignments.results as Array<{ role: string }>)
+          .map(assignment => assignment.role === "Head Coach"
+            ? "head_coach"
+            : assignment.role === "Assistant Coach"
+              ? "assistant_coach"
+              : null)
+          .filter((role): role is "head_coach" | "assistant_coach" => role !== null);
+        const portalRoles = [...new Set([...authenticatedJcpRoles, ...coachPortalRoles])];
+
+        return Response.json({
+          success: true,
+          user: {
+            id: authenticatedJcpUserId,
+            person_id: authenticatedPersonId,
+            name: authenticatedPersonName,
+            roles: portalRoles,
+            login_status: "active",
+            team_assignments: teamAssignments.results,
+            area_assignments: areaAssignments.results,
+            blackout_teams: blackoutTeams.results,
+          },
+        });
+      } catch (error: unknown) {
         return Response.json(
           {
             success: false,
-            code: "ROLE_ACCESS_RESTRICTED",
-            error: "Your JCP Portal account is approved and active, but this area is currently available only to league officers.",
+            error: error instanceof Error ? error.message : String(error),
           },
-          { status: 403 }
+          { status: 500 }
         );
       }
+
     }
 
-    // Return the signed-in user's JCP account and role information.
-    if (path === "/api/me" && request.method === "GET") {
-      return Response.json({
-        success: true,
-        user: {
-          id: authenticatedJcpUserId,
-          person_id: authenticatedPersonId,
-          name: authenticatedPersonName,
-          roles: authenticatedJcpRoles,
-          login_status: "active",
-        },
+    if (path.startsWith("/api/compliance/")) {
+      const complianceResponse = await handleComplianceApi(request, env, {
+        userId: authenticatedJcpUserId!,
+        personId: authenticatedPersonId!,
+        roles: authenticatedJcpRoles,
       });
+      return complianceResponse || Response.json({ success: false, error: "Compliance endpoint not found." }, { status: 404 });
     }
-
 
     
     // ==========================================
@@ -506,6 +637,113 @@ export default {
               : message,
           },
           { status: conflict ? 409 : 500 }
+        );
+      }
+    }
+
+    // Reject a verified registration that is still awaiting officer review.
+    const rejectRegistrationMatch = path.match(
+      /^\/api\/account-approvals\/(\d+)\/reject$/
+    );
+
+    if (rejectRegistrationMatch && request.method === "POST") {
+      try {
+        if (!authenticatedJcpUserId) {
+          return Response.json(
+            { success: false, error: "Officer authorization required." },
+            { status: 403 }
+          );
+        }
+
+        const approvalId = Number(rejectRegistrationMatch[1]);
+        const body = await request.json<{ reason?: unknown }>();
+
+        if (body.reason !== undefined && body.reason !== null && typeof body.reason !== "string") {
+          return Response.json(
+            { success: false, error: "The rejection reason must be text." },
+            { status: 400 }
+          );
+        }
+
+        const rawReason = typeof body.reason === "string" ? body.reason : "";
+        if (rawReason.length > 1000) {
+          return Response.json(
+            { success: false, error: "The rejection reason cannot exceed 1,000 characters." },
+            { status: 400 }
+          );
+        }
+        const reason = rawReason.trim() || null;
+
+        const approval = await env.jcp_portal_db
+          .prepare(`
+            SELECT aa.status, au.emailVerified
+            FROM account_approvals aa
+            INNER JOIN user au ON au.id = aa.auth_user_id
+            WHERE aa.id = ?
+          `)
+          .bind(approvalId)
+          .first<{ status: string; emailVerified: number }>();
+
+        if (!approval) {
+          return Response.json(
+            { success: false, error: "Registration not found." },
+            { status: 404 }
+          );
+        }
+
+        if (approval.status !== "pending_approval") {
+          return Response.json(
+            { success: false, error: "This registration has already been reviewed." },
+            { status: 409 }
+          );
+        }
+
+        if (!approval.emailVerified) {
+          return Response.json(
+            { success: false, error: "The registrant must verify their email first." },
+            { status: 400 }
+          );
+        }
+
+        const result = await env.jcp_portal_db
+          .prepare(`
+            UPDATE account_approvals
+            SET
+              status = 'rejected',
+              rejection_reason = ?,
+              reviewed_by_user_id = ?,
+              reviewed_at = CURRENT_TIMESTAMP,
+              updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+              AND status = 'pending_approval'
+              AND EXISTS (
+                SELECT 1
+                FROM user au
+                WHERE au.id = account_approvals.auth_user_id
+                  AND au.emailVerified = 1
+              )
+          `)
+          .bind(reason, authenticatedJcpUserId, approvalId)
+          .run();
+
+        if (result.meta.changes !== 1) {
+          return Response.json(
+            { success: false, error: "This registration was reviewed by another officer. Refresh the list." },
+            { status: 409 }
+          );
+        }
+
+        return Response.json({
+          success: true,
+          message: "Registration rejected successfully.",
+        });
+      } catch (error: unknown) {
+        return Response.json(
+          {
+            success: false,
+            error: error instanceof Error ? error.message : String(error),
+          },
+          { status: 500 }
         );
       }
     }
@@ -1145,6 +1383,52 @@ export default {
     // ==========================================
     // TEAM MANAGEMENT
     // ==========================================
+
+    // Retrieve coaching assignments for one team (team details panel).
+    const teamAssignmentsMatch = path.match(/^\/api\/teams\/(\d+)\/assignments$/);
+    if (teamAssignmentsMatch && request.method === "GET") {
+      try {
+        const teamId = Number(teamAssignmentsMatch[1]);
+        const team = await env.jcp_portal_db
+          .prepare("SELECT id FROM teams WHERE id = ?")
+          .bind(teamId)
+          .first();
+
+        if (!team) {
+          return Response.json({ success: false, error: "Team not found." }, { status: 404 });
+        }
+
+        const result = await env.jcp_portal_db
+          .prepare(`
+            SELECT
+              pta.id AS assignment_id,
+              pta.person_id,
+              pta.team_id,
+              pta.role,
+              pta.is_active,
+              pta.assigned_at,
+              p.first_name,
+              p.last_name,
+              p.email
+            FROM person_team_assignments pta
+            JOIN people p ON p.id = pta.person_id
+            WHERE pta.team_id = ?
+            ORDER BY
+              CASE pta.role WHEN 'Head Coach' THEN 0 ELSE 1 END,
+              p.last_name,
+              p.first_name
+          `)
+          .bind(teamId)
+          .all();
+
+        return Response.json({ success: true, assignments: result.results });
+      } catch (error: unknown) {
+        return Response.json(
+          { success: false, error: error instanceof Error ? error.message : String(error) },
+          { status: 500 }
+        );
+      }
+    }
 
     // Retrieve teams for a season
     if (path === "/api/teams" && request.method === "GET") {
@@ -1898,9 +2182,11 @@ export default {
         const personId = Number(personMatch[1]);
         const person = await env.jcp_portal_db
           .prepare(`
-            SELECT id, first_name, last_name, email, phone, is_active, created_at, updated_at
-            FROM people
-            WHERE id = ?
+            SELECT p.id, p.first_name, p.last_name, p.email, p.phone, p.is_active,
+                   p.created_at, p.updated_at, u.id AS login_user_id, u.is_active AS login_is_active
+            FROM people p
+            LEFT JOIN users u ON u.person_id = p.id
+            WHERE p.id = ?
           `)
           .bind(personId)
           .first();
@@ -1957,11 +2243,39 @@ export default {
           .bind(personId)
           .all();
 
+        const seasonRoles = await env.jcp_portal_db
+          .prepare(`
+            SELECT
+              psr.id AS assignment_id,
+              psr.person_id,
+              psr.season_id,
+              psr.volunteer_role_id,
+              psr.is_active,
+              psr.assigned_at,
+              vr.code AS role_code,
+              vr.name AS role_name,
+              s.name AS season_name
+            FROM person_season_roles psr
+            JOIN volunteer_roles vr ON vr.id = psr.volunteer_role_id
+            JOIN seasons s ON s.id = psr.season_id
+            WHERE psr.person_id = ?
+            ORDER BY s.start_date DESC, vr.sort_order, vr.name
+          `)
+          .bind(personId)
+          .all();
+
+        const portalRoles = await env.jcp_portal_db
+          .prepare(`SELECT role FROM user_roles WHERE user_id = ? ORDER BY role`)
+          .bind((await env.jcp_portal_db.prepare("SELECT id FROM users WHERE person_id = ?").bind(personId).first<{ id: number }>())?.id ?? -1)
+          .all<{ role: string }>();
+
         return Response.json({
           success: true,
           person,
           team_assignments: teamAssignments.results,
           area_assignments: areaAssignments.results,
+          season_roles: seasonRoles.results,
+          portal_roles: portalRoles.results.map(row => row.role),
         });
       } catch (error: unknown) {
         return Response.json(
@@ -1971,6 +2285,50 @@ export default {
           },
           { status: 500 }
         );
+      }
+    }
+
+    // League Officers assign persistent portal roles to linked login accounts.
+    const personPortalRolesMatch = path.match(/^\/api\/people\/(\d+)\/portal-roles$/);
+    if (personPortalRolesMatch && request.method === "POST") {
+      try {
+        const personId = Number(personPortalRolesMatch[1]);
+        const body = await request.json<{ role?: string }>();
+        const role = body.role?.trim();
+        if (role !== "compliance_admin" && role !== "compliance_reviewer") {
+          return Response.json({ success: false, error: "Select a valid compliance portal role." }, { status: 400 });
+        }
+        const linkedUser = await env.jcp_portal_db
+          .prepare("SELECT id FROM users WHERE person_id = ? AND is_active = 1")
+          .bind(personId)
+          .first<{ id: number }>();
+        if (!linkedUser) {
+          return Response.json({ success: false, error: "This person needs an active linked login before a portal role can be assigned." }, { status: 409 });
+        }
+        await env.jcp_portal_db.prepare(`
+          INSERT INTO user_roles (user_id, role, assigned_by_user_id)
+          VALUES (?, ?, ?)
+          ON CONFLICT(user_id, role) DO NOTHING
+        `).bind(linkedUser.id, role, authenticatedJcpUserId).run();
+        return Response.json({ success: true, role });
+      } catch (error: unknown) {
+        return Response.json({ success: false, error: error instanceof Error ? error.message : String(error) }, { status: 500 });
+      }
+    }
+
+    if (personPortalRolesMatch && request.method === "DELETE") {
+      try {
+        const personId = Number(personPortalRolesMatch[1]);
+        const role = url.searchParams.get("role");
+        if (role !== "compliance_admin" && role !== "compliance_reviewer") {
+          return Response.json({ success: false, error: "Select a valid compliance portal role." }, { status: 400 });
+        }
+        await env.jcp_portal_db.prepare(`
+          DELETE FROM user_roles WHERE user_id = (SELECT id FROM users WHERE person_id = ?) AND role = ?
+        `).bind(personId, role).run();
+        return Response.json({ success: true, role });
+      } catch (error: unknown) {
+        return Response.json({ success: false, error: error instanceof Error ? error.message : String(error) }, { status: 500 });
       }
     }
 
@@ -2177,6 +2535,13 @@ export default {
           );
         }
 
+        if (role !== "Head Coach" && role !== "Assistant Coach") {
+          return Response.json(
+            { success: false, error: "Team position must be Head Coach or Assistant Coach." },
+            { status: 400 }
+          );
+        }
+
         const person = await env.jcp_portal_db
           .prepare("SELECT id, is_active FROM people WHERE id = ?")
           .bind(personId)
@@ -2197,7 +2562,7 @@ export default {
 
         const team = await env.jcp_portal_db
           .prepare(`
-            SELECT t.id
+            SELECT t.id, t.season_id
             FROM teams t
             JOIN divisions d ON d.id = t.division_id
             JOIN season_divisions sd
@@ -2208,7 +2573,7 @@ export default {
               AND sd.is_active = 1
           `)
           .bind(body.team_id)
-          .first();
+          .first<{ id: number; season_id: number }>();
 
         if (!team) {
           return Response.json(
@@ -2226,6 +2591,22 @@ export default {
           .bind(personId, body.team_id, role)
           .first();
 
+        // A team coaching assignment automatically grants the season-level Coach
+        // volunteer role. It is intentionally NOT removed when team assignments
+        // are later deactivated; officers manage that role independently.
+        await env.jcp_portal_db
+          .prepare(`
+            INSERT INTO person_season_roles
+              (person_id, season_id, volunteer_role_id, assigned_by_user_id, is_active)
+            SELECT ?, ?, vr.id, ?, 1
+            FROM volunteer_roles vr
+            WHERE vr.code = 'coach'
+            ON CONFLICT(person_id, season_id, volunteer_role_id)
+            DO UPDATE SET is_active = 1
+          `)
+          .bind(personId, team.season_id, authenticatedJcpUserId)
+          .run();
+
         return Response.json({ success: true, assignment: result }, { status: 201 });
       } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
@@ -2234,7 +2615,7 @@ export default {
           {
             success: false,
             error: duplicate
-              ? "This person already has that role assignment for this team."
+              ? "This person already has an active position on this team, or the team already has an active Head Coach."
               : message,
           },
           { status: duplicate ? 409 : 500 }
@@ -2267,9 +2648,11 @@ export default {
             { status: 400 }
           );
         }
-        if (body.role !== undefined && !body.role.trim()) {
+        if (body.role !== undefined &&
+            body.role.trim() !== "Head Coach" &&
+            body.role.trim() !== "Assistant Coach") {
           return Response.json(
-            { success: false, error: "Assignment role cannot be blank." },
+            { success: false, error: "Team position must be Head Coach or Assistant Coach." },
             { status: 400 }
           );
         }
@@ -2304,6 +2687,27 @@ export default {
           .bind(role, isActive, assignmentId, personId)
           .first();
 
+        if (result && isActive === 1) {
+          const assignmentTeam = await env.jcp_portal_db
+            .prepare("SELECT season_id FROM teams WHERE id = (SELECT team_id FROM person_team_assignments WHERE id = ?)")
+            .bind(assignmentId)
+            .first<{ season_id: number }>();
+          if (assignmentTeam) {
+            await env.jcp_portal_db
+              .prepare(`
+                INSERT INTO person_season_roles
+                  (person_id, season_id, volunteer_role_id, assigned_by_user_id, is_active)
+                SELECT ?, ?, vr.id, ?, 1
+                FROM volunteer_roles vr
+                WHERE vr.code = 'coach'
+                ON CONFLICT(person_id, season_id, volunteer_role_id)
+                DO UPDATE SET is_active = 1
+              `)
+              .bind(personId, assignmentTeam.season_id, authenticatedJcpUserId)
+              .run();
+          }
+        }
+
         return Response.json({ success: true, assignment: result });
       } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
@@ -2312,10 +2716,163 @@ export default {
           {
             success: false,
             error: duplicate
-              ? "This person already has that role assignment for this team."
+              ? "This person already has an active position on this team, or the team already has an active Head Coach."
               : message,
           },
           { status: duplicate ? 409 : 500 }
+        );
+      }
+    }
+
+    // ==========================================
+    // PERSON / SEASON VOLUNTEER ROLES
+    // ==========================================
+
+    const personSeasonRolesMatch = path.match(
+      /^\/api\/people\/(\d+)\/season-roles$/
+    );
+
+    // List a person's season-specific volunteer roles.
+    if (personSeasonRolesMatch && request.method === "GET") {
+      try {
+        const personId = Number(personSeasonRolesMatch[1]);
+        const includeInactive = url.searchParams.get("include_inactive") === "true";
+        const result = await env.jcp_portal_db
+          .prepare(`
+            SELECT
+              psr.id AS assignment_id,
+              psr.person_id,
+              psr.season_id,
+              psr.volunteer_role_id,
+              psr.is_active,
+              psr.assigned_at,
+              vr.code AS role_code,
+              vr.name AS role_name,
+              s.name AS season_name
+            FROM person_season_roles psr
+            JOIN volunteer_roles vr ON vr.id = psr.volunteer_role_id
+            JOIN seasons s ON s.id = psr.season_id
+            WHERE psr.person_id = ?
+              AND (? = 1 OR psr.is_active = 1)
+            ORDER BY s.start_date DESC, vr.sort_order, vr.name
+          `)
+          .bind(personId, includeInactive ? 1 : 0)
+          .all();
+        return Response.json({ success: true, assignments: result.results });
+      } catch (error: unknown) {
+        return Response.json(
+          { success: false, error: error instanceof Error ? error.message : String(error) },
+          { status: 500 }
+        );
+      }
+    }
+
+    // Add a volunteer role for a person in a season.
+    if (personSeasonRolesMatch && request.method === "POST") {
+      try {
+        const personId = Number(personSeasonRolesMatch[1]);
+        const body = await request.json<{ season_id?: number; volunteer_role_id?: number }>();
+        if (!Number.isInteger(body.season_id) || body.season_id! <= 0 ||
+            !Number.isInteger(body.volunteer_role_id) || body.volunteer_role_id! <= 0) {
+          return Response.json(
+            { success: false, error: "A valid season and volunteer role are required." },
+            { status: 400 }
+          );
+        }
+
+        const person = await env.jcp_portal_db
+          .prepare("SELECT id, is_active FROM people WHERE id = ?")
+          .bind(personId)
+          .first<{ id: number; is_active: number }>();
+        if (!person) {
+          return Response.json({ success: false, error: "Person not found." }, { status: 404 });
+        }
+        if (person.is_active !== 1) {
+          return Response.json(
+            { success: false, error: "Activate this person before assigning a volunteer role." },
+            { status: 409 }
+          );
+        }
+
+        const validRole = await env.jcp_portal_db
+          .prepare("SELECT id FROM volunteer_roles WHERE id = ? AND is_active = 1")
+          .bind(body.volunteer_role_id)
+          .first();
+        if (!validRole) {
+          return Response.json({ success: false, error: "The selected volunteer role is inactive or unavailable." }, { status: 409 });
+        }
+        const validSeason = await env.jcp_portal_db
+          .prepare("SELECT id FROM seasons WHERE id = ?")
+          .bind(body.season_id)
+          .first();
+        if (!validSeason) {
+          return Response.json({ success: false, error: "Season not found." }, { status: 404 });
+        }
+
+        const result = await env.jcp_portal_db
+          .prepare(`
+            INSERT INTO person_season_roles (person_id, season_id, volunteer_role_id, assigned_by_user_id)
+            VALUES (?, ?, ?, ?)
+            RETURNING id AS assignment_id, person_id, season_id, volunteer_role_id, is_active, assigned_at
+          `)
+          .bind(personId, body.season_id, body.volunteer_role_id, authenticatedJcpUserId)
+          .first();
+        return Response.json({ success: true, assignment: result }, { status: 201 });
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
+        const duplicate = message.includes("UNIQUE");
+        return Response.json(
+          { success: false, error: duplicate ? "This volunteer role is already assigned to this person for that season." : message },
+          { status: duplicate ? 409 : 500 }
+        );
+      }
+    }
+
+    const personSeasonRoleMatch = path.match(
+      /^\/api\/people\/(\d+)\/season-roles\/(\d+)$/
+    );
+
+    // Activate or deactivate a volunteer-role assignment without deleting its history.
+    if (personSeasonRoleMatch && request.method === "PATCH") {
+      try {
+        const personId = Number(personSeasonRoleMatch[1]);
+        const assignmentId = Number(personSeasonRoleMatch[2]);
+        const body = await request.json<{ is_active?: boolean }>();
+        if (typeof body.is_active !== "boolean") {
+          return Response.json({ success: false, error: "A valid active status is required." }, { status: 400 });
+        }
+        const result = await env.jcp_portal_db
+          .prepare(`
+            UPDATE person_season_roles
+            SET is_active = ?
+            WHERE id = ? AND person_id = ?
+            RETURNING id AS assignment_id, person_id, season_id, volunteer_role_id, is_active, assigned_at
+          `)
+          .bind(body.is_active ? 1 : 0, assignmentId, personId)
+          .first();
+        if (!result) {
+          return Response.json({ success: false, error: "Volunteer-role assignment not found." }, { status: 404 });
+        }
+        return Response.json({ success: true, assignment: result });
+      } catch (error: unknown) {
+        return Response.json(
+          { success: false, error: error instanceof Error ? error.message : String(error) },
+          { status: 500 }
+        );
+      }
+    }
+
+    // Retrieve the controlled volunteer-role catalog for assignment forms.
+    if (path === "/api/volunteer-roles" && request.method === "GET") {
+      try {
+        const result = await env.jcp_portal_db
+          .prepare("SELECT id, code, name, description, is_active, sort_order FROM volunteer_roles WHERE is_active = 1 ORDER BY sort_order, name")
+          .all();
+        return Response.json({ success: true, roles: result.results });
+      } catch (error: unknown) {
+        return Response.json(
+          { success: false, error: error instanceof Error ? error.message : String(error) },
+          { status: 500 }
         );
       }
     }
@@ -2421,15 +2978,26 @@ export default {
           );
         }
 
-        const result = await env.jcp_portal_db
-          .prepare(`
+        // Create the Area assignment and its season-level Area Rep role together.
+        // The unique person/season/role constraint makes this safe to retry.
+        const results = await env.jcp_portal_db.batch([
+          env.jcp_portal_db.prepare(`
             INSERT INTO person_area_assignments (person_id, area_id, season_id)
             VALUES (?, ?, ?)
             RETURNING id, person_id, area_id, season_id, is_active, assigned_at
-          `)
-          .bind(personId, body.area_id, body.season_id)
-          .first();
+          `).bind(personId, body.area_id, body.season_id),
+          env.jcp_portal_db.prepare(`
+            INSERT INTO person_season_roles
+              (person_id, season_id, volunteer_role_id, assigned_by_user_id, is_active)
+            SELECT ?, ?, vr.id, ?, 1
+            FROM volunteer_roles vr
+            WHERE vr.code = 'area_rep'
+            ON CONFLICT(person_id, season_id, volunteer_role_id)
+            DO UPDATE SET is_active = 1
+          `).bind(personId, body.season_id, authenticatedJcpUserId)
+        ]);
 
+        const result = results[0].results?.[0] ?? null;
         return Response.json({ success: true, assignment: result }, { status: 201 });
       } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
@@ -2518,23 +3086,43 @@ export default {
           );
         }
 
-        const result = await env.jcp_portal_db
+        const existing = await env.jcp_portal_db
           .prepare(`
-            UPDATE person_area_assignments
-            SET is_active = ?
+            SELECT id, season_id
+            FROM person_area_assignments
             WHERE id = ? AND person_id = ?
-            RETURNING id, person_id, area_id, season_id, is_active, assigned_at
           `)
-          .bind(body.is_active ? 1 : 0, assignmentId, personId)
-          .first();
+          .bind(assignmentId, personId)
+          .first<{ id: number; season_id: number }>();
 
-        if (!result) {
+        if (!existing) {
           return Response.json(
             { success: false, error: "Area Rep assignment not found." },
             { status: 404 }
           );
         }
 
+        // Keep the season-level Area Rep role in sync with this assignment.
+        // Unlike Coach, Area Rep is directly tied to the Area assignment.
+        const results = await env.jcp_portal_db.batch([
+          env.jcp_portal_db.prepare(`
+            UPDATE person_area_assignments
+            SET is_active = ?
+            WHERE id = ? AND person_id = ?
+            RETURNING id, person_id, area_id, season_id, is_active, assigned_at
+          `).bind(body.is_active ? 1 : 0, assignmentId, personId),
+          env.jcp_portal_db.prepare(`
+            INSERT INTO person_season_roles
+              (person_id, season_id, volunteer_role_id, assigned_by_user_id, is_active)
+            SELECT ?, ?, vr.id, ?, ?
+            FROM volunteer_roles vr
+            WHERE vr.code = 'area_rep'
+            ON CONFLICT(person_id, season_id, volunteer_role_id)
+            DO UPDATE SET is_active = excluded.is_active
+          `).bind(personId, existing.season_id, authenticatedJcpUserId, body.is_active ? 1 : 0)
+        ]);
+
+        const result = results[0].results?.[0] ?? null;
         return Response.json({ success: true, assignment: result });
       } catch (error: unknown) {
         return Response.json(
@@ -2546,6 +3134,709 @@ export default {
         );
       }
     }
+
+
+    // ==========================================
+    // TEAM BLACKOUTS
+    // ==========================================
+
+    // Retrieve blackouts within the signed-in user's authorized scope.
+    if (path === "/api/team-blackouts" && request.method === "GET") {
+      try {
+        if (!authenticatedPersonId) {
+          return Response.json(
+            { success: false, error: "A linked JCP person profile is required." },
+            { status: 403 }
+          );
+        }
+
+        const seasonId = Number(url.searchParams.get("season_id"));
+
+        if (!Number.isInteger(seasonId) || seasonId <= 0) {
+          return Response.json(
+            { success: false, error: "A valid season_id is required." },
+            { status: 400 }
+          );
+        }
+
+        const isOfficer = authenticatedJcpRoles.includes("league_officer");
+
+        const result = await env.jcp_portal_db
+          .prepare(`
+            SELECT
+              b.id,
+              b.team_id,
+              b.season_id,
+              b.blackout_date,
+              b.start_time,
+              b.end_time,
+              b.description,
+              b.entered_by_person_id,
+              b.entered_by_role,
+              b.created_at,
+              b.updated_at,
+              t.name AS team_name,
+              d.name AS division_name,
+              t.area_id,
+              a.name AS area_name,
+              p.first_name || ' ' || p.last_name AS entered_by_name
+            FROM team_blackouts b
+            JOIN teams t ON t.id = b.team_id
+            JOIN divisions d ON d.id = t.division_id
+            LEFT JOIN areas a ON a.id = t.area_id
+            JOIN people p ON p.id = b.entered_by_person_id
+            WHERE b.season_id = ?
+              AND (
+                ? = 1
+                OR EXISTS (
+                  SELECT 1
+                  FROM person_team_assignments pta
+                  WHERE pta.person_id = ?
+                    AND pta.team_id = b.team_id
+                    AND pta.is_active = 1
+                )
+                OR EXISTS (
+                  SELECT 1
+                  FROM person_area_assignments paa
+                  WHERE paa.person_id = ?
+                    AND paa.area_id = t.area_id
+                    AND paa.season_id = b.season_id
+                    AND paa.is_active = 1
+                )
+              )
+            ORDER BY b.blackout_date, t.name, b.start_time
+          `)
+          .bind(
+            seasonId,
+            isOfficer ? 1 : 0,
+            authenticatedPersonId,
+            authenticatedPersonId
+          )
+          .all();
+
+        return Response.json({
+          success: true,
+          blackouts: result.results,
+        });
+      } catch (error: unknown) {
+        return Response.json(
+          {
+            success: false,
+            error: error instanceof Error ? error.message : String(error),
+          },
+          { status: 500 }
+        );
+      }
+    }
+
+    // Create a blackout for an authorized team.
+    if (path === "/api/team-blackouts" && request.method === "POST") {
+      try {
+        if (!authenticatedPersonId) {
+          return Response.json(
+            { success: false, error: "A linked JCP person profile is required." },
+            { status: 403 }
+          );
+        }
+
+        const body = await request.json<{
+          team_id?: number;
+          season_id?: number;
+          blackout_date?: string;
+          start_time?: string | null;
+          end_time?: string | null;
+          description?: string | null;
+        }>();
+
+        const teamId = body.team_id;
+        const seasonId = body.season_id;
+        const blackoutDate = body.blackout_date?.trim();
+        const startTime = body.start_time?.trim() || null;
+        const endTime = body.end_time?.trim() || null;
+        const description = body.description?.trim() || null;
+
+        if (
+          !Number.isInteger(teamId) || teamId! <= 0 ||
+          !Number.isInteger(seasonId) || seasonId! <= 0 ||
+          !blackoutDate ||
+          !/^\d{4}-\d{2}-\d{2}$/.test(blackoutDate)
+        ) {
+          return Response.json(
+            { success: false, error: "A valid team, season, and blackout date are required." },
+            { status: 400 }
+          );
+        }
+
+        if (
+          (startTime === null) !== (endTime === null) ||
+          (startTime !== null &&
+            (!/^([01]\d|2[0-3]):[0-5]\d$/.test(startTime) ||
+             !/^([01]\d|2[0-3]):[0-5]\d$/.test(endTime!) ||
+             startTime >= endTime!))
+        ) {
+          return Response.json(
+            { success: false, error: "Provide both valid times, with the end time after the start time, or leave both blank for an all-day blackout." },
+            { status: 400 }
+          );
+        }
+
+        const team = await env.jcp_portal_db
+          .prepare(`
+            SELECT id, season_id, area_id
+            FROM teams
+            WHERE id = ?
+              AND season_id = ?
+              AND is_active = 1
+          `)
+          .bind(teamId, seasonId)
+          .first<{
+            id: number;
+            season_id: number;
+            area_id: number | null;
+          }>();
+
+        if (!team) {
+          return Response.json(
+            { success: false, error: "The selected team is not active in that season." },
+            { status: 404 }
+          );
+        }
+
+        const person = await env.jcp_portal_db
+          .prepare("SELECT id FROM people WHERE id = ? AND is_active = 1")
+          .bind(authenticatedPersonId)
+          .first();
+
+        if (!person) {
+          return Response.json(
+            { success: false, error: "Your JCP person profile is inactive." },
+            { status: 403 }
+          );
+        }
+
+        const isOfficer = authenticatedJcpRoles.includes("league_officer");
+
+        const coachAssignment = await env.jcp_portal_db
+          .prepare(`
+            SELECT role
+            FROM person_team_assignments
+            WHERE person_id = ?
+              AND team_id = ?
+              AND is_active = 1
+              AND role IN ('Head Coach', 'Assistant Coach')
+            LIMIT 1
+          `)
+          .bind(authenticatedPersonId, teamId)
+          .first<{ role: string }>();
+
+        const areaAssignment = await env.jcp_portal_db
+          .prepare(`
+            SELECT id
+            FROM person_area_assignments
+            WHERE person_id = ?
+              AND area_id = ?
+              AND season_id = ?
+              AND is_active = 1
+            LIMIT 1
+          `)
+          .bind(authenticatedPersonId, team.area_id, seasonId)
+          .first();
+
+        if (!isOfficer && !coachAssignment && !areaAssignment) {
+          return Response.json(
+            { success: false, error: "You are not authorized to submit a blackout for this team." },
+            { status: 403 }
+          );
+        }
+
+        const existingBlackout = await env.jcp_portal_db
+          .prepare(`
+            SELECT id
+            FROM team_blackouts
+            WHERE team_id = ?
+              AND blackout_date = ?
+            LIMIT 1
+          `)
+          .bind(teamId, blackoutDate)
+          .first();
+
+        if (existingBlackout) {
+          return Response.json(
+            {
+              success: false,
+              code: "DUPLICATE_BLACKOUT",
+              error: "A blackout already exists for this team on this date.",
+            },
+            { status: 409 }
+          );
+        }
+
+        // Record the highest-scope role used when entering this blackout.
+        const enteredByRole = isOfficer
+          ? "league_officer"
+          : areaAssignment
+            ? "area_rep"
+            : coachAssignment?.role === "Head Coach"
+              ? "head_coach"
+              : "assistant_coach";
+
+        const result = await env.jcp_portal_db
+          .prepare(`
+            INSERT INTO team_blackouts (
+              team_id,
+              season_id,
+              blackout_date,
+              start_time,
+              end_time,
+              description,
+              entered_by_person_id,
+              entered_by_role
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING *
+          `)
+          .bind(
+            teamId,
+            seasonId,
+            blackoutDate,
+            startTime,
+            endTime,
+            description,
+            authenticatedPersonId,
+            enteredByRole
+          )
+          .first();
+
+        return Response.json(
+          {
+            success: true,
+            blackout: result,
+            message: "Blackout date added successfully.",
+          },
+          { status: 201 }
+        );
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message.includes("DUPLICATE_TEAM_BLACKOUT")) {
+          return Response.json(
+            {
+              success: false,
+              code: "DUPLICATE_BLACKOUT",
+              error: "A blackout already exists for this team on this date.",
+            },
+            { status: 409 }
+          );
+        }
+        return Response.json(
+          {
+            success: false,
+            error: message,
+          },
+          { status: 500 }
+        );
+      }
+    }
+
+
+    // Edit an existing blackout, subject to the entry's original role and scope.
+    const blackoutMatch = path.match(/^\/api\/team-blackouts\/(\d+)$/);
+
+    if (blackoutMatch && request.method === "PUT") {
+      try {
+        if (!authenticatedPersonId) {
+          return Response.json(
+            { success: false, error: "A linked JCP person profile is required." },
+            { status: 403 }
+          );
+        }
+
+        const blackoutId = Number(blackoutMatch[1]);
+
+        const existing = await env.jcp_portal_db
+          .prepare(`
+            SELECT
+              b.id,
+              b.team_id,
+              b.season_id,
+              b.blackout_date,
+              b.start_time,
+              b.end_time,
+              b.description,
+              b.entered_by_role,
+              t.area_id
+            FROM team_blackouts b
+            JOIN teams t ON t.id = b.team_id
+            WHERE b.id = ?
+          `)
+          .bind(blackoutId)
+          .first<{
+            id: number;
+            team_id: number;
+            season_id: number;
+            blackout_date: string;
+            start_time: string | null;
+            end_time: string | null;
+            description: string | null;
+            entered_by_role: string;
+            area_id: number | null;
+          }>();
+
+        if (!existing) {
+          return Response.json(
+            { success: false, error: "Blackout not found." },
+            { status: 404 }
+          );
+        }
+
+        const person = await env.jcp_portal_db
+          .prepare("SELECT id FROM people WHERE id = ? AND is_active = 1")
+          .bind(authenticatedPersonId)
+          .first();
+
+        if (!person) {
+          return Response.json(
+            { success: false, error: "Your JCP person profile is inactive." },
+            { status: 403 }
+          );
+        }
+
+        const isOfficer = authenticatedJcpRoles.includes("league_officer");
+
+        let canManage = isOfficer;
+
+        if (!isOfficer) {
+          // Coaches can manage coach-entered blackouts for their own team.
+          const coachAssignment = await env.jcp_portal_db
+            .prepare(`
+              SELECT 1
+              FROM person_team_assignments
+              WHERE person_id = ?
+                AND team_id = ?
+                AND is_active = 1
+                AND role IN ('Head Coach', 'Assistant Coach')
+              LIMIT 1
+            `)
+            .bind(authenticatedPersonId, existing.team_id)
+            .first();
+
+          // Area Reps can manage coach and Area Rep entries
+          // within their assigned Area and season.
+          const areaAssignment = await env.jcp_portal_db
+            .prepare(`
+              SELECT 1
+              FROM person_area_assignments
+              WHERE person_id = ?
+                AND area_id = ?
+                AND season_id = ?
+                AND is_active = 1
+              LIMIT 1
+            `)
+            .bind(
+              authenticatedPersonId,
+              existing.area_id,
+              existing.season_id
+            )
+            .first();
+
+          if (existing.entered_by_role === "head_coach" ||
+              existing.entered_by_role === "assistant_coach") {
+            canManage = !!coachAssignment || !!areaAssignment;
+          } else if (existing.entered_by_role === "area_rep") {
+            canManage = !!areaAssignment;
+          } else {
+            // League Officer entries can only be managed by officers.
+            canManage = false;
+          }
+        }
+
+        if (!canManage) {
+          return Response.json(
+            { success: false, error: "You are not authorized to edit this blackout." },
+            { status: 403 }
+          );
+        }
+
+        const body = await request.json<{
+          blackout_date?: string;
+          start_time?: string | null;
+          end_time?: string | null;
+          description?: string | null;
+        }>();
+
+        const blackoutDate =
+          body.blackout_date === undefined
+            ? existing.blackout_date
+            : body.blackout_date.trim();
+
+        const startTime =
+          body.start_time === undefined
+            ? existing.start_time
+            : body.start_time?.trim() || null;
+
+        const endTime =
+          body.end_time === undefined
+            ? existing.end_time
+            : body.end_time?.trim() || null;
+
+        const description =
+          body.description === undefined
+            ? existing.description
+            : body.description?.trim() || null;
+
+        const parsedDate = new Date(`${blackoutDate}T00:00:00Z`);
+        const validDate =
+          /^\d{4}-\d{2}-\d{2}$/.test(blackoutDate) &&
+          !Number.isNaN(parsedDate.getTime()) &&
+          parsedDate.toISOString().slice(0, 10) === blackoutDate;
+
+        if (!validDate) {
+          return Response.json(
+            { success: false, error: "A valid blackout date is required." },
+            { status: 400 }
+          );
+        }
+
+        if (
+          (startTime === null) !== (endTime === null) ||
+          (startTime !== null &&
+            (!/^([01]\d|2[0-3]):[0-5]\d$/.test(startTime) ||
+             !/^([01]\d|2[0-3]):[0-5]\d$/.test(endTime!) ||
+             startTime >= endTime!))
+        ) {
+          return Response.json(
+            {
+              success: false,
+              error: "Provide both valid times, with the end time after the start time, or leave both blank for an all-day blackout."
+            },
+            { status: 400 }
+          );
+        }
+
+        const conflictingBlackout = blackoutDate === existing.blackout_date
+          ? null
+          : await env.jcp_portal_db
+            .prepare(`
+              SELECT id
+              FROM team_blackouts
+              WHERE team_id = ?
+                AND blackout_date = ?
+                AND id <> ?
+              LIMIT 1
+            `)
+            .bind(existing.team_id, blackoutDate, blackoutId)
+            .first();
+
+        if (conflictingBlackout) {
+          return Response.json(
+            {
+              success: false,
+              code: "DUPLICATE_BLACKOUT",
+              error: "Another blackout already exists for this team on this date.",
+            },
+            { status: 409 }
+          );
+        }
+
+        const result = await env.jcp_portal_db
+          .prepare(`
+            UPDATE team_blackouts
+            SET
+              blackout_date = ?,
+              start_time = ?,
+              end_time = ?,
+              description = ?,
+              updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            RETURNING *
+          `)
+          .bind(
+            blackoutDate,
+            startTime,
+            endTime,
+            description,
+            blackoutId
+          )
+          .first();
+
+        return Response.json({
+          success: true,
+          blackout: result,
+          message: "Blackout updated successfully."
+        });
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message.includes("DUPLICATE_TEAM_BLACKOUT")) {
+          return Response.json(
+            {
+              success: false,
+              code: "DUPLICATE_BLACKOUT",
+              error: "Another blackout already exists for this team on this date.",
+            },
+            { status: 409 }
+          );
+        }
+        return Response.json(
+          {
+            success: false,
+            error: message
+          },
+          { status: 500 }
+        );
+      }
+    }
+
+
+const deleteBlackoutMatch = path.match(/^\/api\/team-blackouts\/(\d+)$/);
+
+if (deleteBlackoutMatch && request.method === "DELETE") {
+  try {
+    if (!authenticatedPersonId) {
+      return Response.json(
+        { error: "Person account required." },
+        { status: 403 }
+      );
+    }
+
+    const blackoutId = Number(deleteBlackoutMatch[1]);
+
+    if (!Number.isInteger(blackoutId) || blackoutId <= 0) {
+      return Response.json(
+        { error: "Invalid blackout ID." },
+        { status: 400 }
+      );
+    }
+
+    const blackout = await env.jcp_portal_db
+      .prepare(`
+        SELECT
+          tb.id,
+          tb.team_id,
+          tb.season_id,
+          tb.entered_by_role,
+          t.area_id
+        FROM team_blackouts tb
+        JOIN teams t ON t.id = tb.team_id
+        WHERE tb.id = ?
+      `)
+      .bind(blackoutId)
+      .first<{
+        id: number;
+        team_id: number;
+        season_id: number;
+        entered_by_role: string;
+        area_id: number;
+      }>();
+
+    if (!blackout) {
+      return Response.json(
+        { error: "Blackout not found." },
+        { status: 404 }
+      );
+    }
+
+    const person = await env.jcp_portal_db
+      .prepare(`
+        SELECT id
+        FROM people
+        WHERE id = ?
+          AND is_active = 1
+      `)
+      .bind(authenticatedPersonId)
+      .first();
+
+    if (!person) {
+      return Response.json(
+        { error: "Active person account required." },
+        { status: 403 }
+      );
+    }
+
+    const isOfficer =
+      authenticatedJcpRoles.includes("league_officer");
+
+    let hasCoachAssignment = false;
+    let hasAreaRepAssignment = false;
+
+    if (!isOfficer) {
+      const coachAssignment = await env.jcp_portal_db
+        .prepare(`
+          SELECT id
+          FROM person_team_assignments
+          WHERE person_id = ?
+            AND team_id = ?
+            AND is_active = 1
+            AND role IN ('Head Coach', 'Assistant Coach')
+          LIMIT 1
+        `)
+        .bind(authenticatedPersonId, blackout.team_id)
+        .first();
+
+      hasCoachAssignment = !!coachAssignment;
+
+      const areaRepAssignment = await env.jcp_portal_db
+        .prepare(`
+          SELECT id
+          FROM person_area_assignments
+          WHERE person_id = ?
+            AND area_id = ?
+            AND season_id = ?
+            AND is_active = 1
+          LIMIT 1
+        `)
+        .bind(
+          authenticatedPersonId,
+          blackout.area_id,
+          blackout.season_id
+        )
+        .first();
+
+      hasAreaRepAssignment = !!areaRepAssignment;
+    }
+
+    let canDelete = isOfficer;
+
+    if (!canDelete) {
+      if (
+        blackout.entered_by_role === "head_coach" ||
+        blackout.entered_by_role === "assistant_coach"
+      ) {
+        canDelete = hasCoachAssignment || hasAreaRepAssignment;
+      } else if (blackout.entered_by_role === "area_rep") {
+        canDelete = hasAreaRepAssignment;
+      }
+      // League Officer entries can only be deleted by an Officer.
+    }
+
+    if (!canDelete) {
+      return Response.json(
+        { error: "You do not have permission to delete this blackout." },
+        { status: 403 }
+      );
+    }
+
+    await env.jcp_portal_db
+      .prepare(`
+        DELETE FROM team_blackouts
+        WHERE id = ?
+      `)
+      .bind(blackoutId)
+      .run();
+
+    return Response.json({
+      success: true,
+      message: "Blackout deleted."
+    });
+  } catch (error) {
+    console.error("Error deleting team blackout:", error);
+
+    return Response.json(
+      { error: "Unable to delete blackout." },
+      { status: 500 }
+    );
+  }
+}
+
+
 
     return new Response("Not Found", { status: 404 });
   },

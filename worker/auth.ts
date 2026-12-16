@@ -4,6 +4,7 @@ declare global {
   interface Env {
     BETTER_AUTH_SECRET: string;
     RESEND_API_KEY: string;
+    COMPLIANCE_DOCUMENTS: R2Bucket;
   }
 }
 

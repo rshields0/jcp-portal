@@ -55,13 +55,23 @@ export default function AuthGate({ children }: AuthGateProps) {
         if (cancelled) return
 
         if (response.ok && result.success && result.user) {
-          setAccessStatus(
-            result.user.roles?.includes('league_officer')
-              ? 'approved'
-              : 'restricted'
-          )
-          return
-        }
+  const allowedRoles = [
+    'league_officer',
+    'area_rep',
+    'head_coach',
+    'assistant_coach',
+    'compliance_admin',
+    'compliance_reviewer',
+    'person',
+  ]
+
+  const hasPortalAccess = result.user.roles?.some(role =>
+    allowedRoles.includes(role)
+  )
+
+  setAccessStatus(hasPortalAccess ? 'approved' : 'restricted')
+  return
+}
 
         switch (result.code) {
           case 'PENDING_APPROVAL':

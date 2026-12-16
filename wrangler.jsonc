@@ -22,6 +22,12 @@
 			"database_name": "jcp-portal-db",
 			"database_id": "3d342cfc-75ab-4912-a98c-8d8d18369039"
 		}
+	],
+	"r2_buckets": [
+		{
+			"binding": "COMPLIANCE_DOCUMENTS",
+			"bucket_name": "jcp-portal-compliance-documents"
+		}
 	]
 	/**
 	 * Smart Placement
